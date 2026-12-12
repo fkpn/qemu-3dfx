@@ -1,0 +1,5 @@
+# Shell scripts must keep LF line endings, even with core.autocrlf=true on Windows
+scripts/* text eol=lf
+*.sh text eol=lf
+# Patches are applied byte-for-byte
+*.patch -text

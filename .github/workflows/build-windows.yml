@@ -1,0 +1,50 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore: ['**.md']
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      qemu_version:
+        description: 'QEMU release to build (needs a matching 0?-qemuNNx-mesa-glide.patch)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  qemu-windows-x64:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            git make patch diffutils
+          pacboy: >-
+            toolchain:p meson:p ninja:p python:p python-distlib:p pkgconf:p
+            autotools:p
+            glib2:p pixman:p SDL2:p SDL2_image:p libslirp:p zstd:p zlib:p
+            libpng:p libjpeg-turbo:p capstone:p dtc:p libepoxy:p
+            libusb:p usbredir:p lzo2:p snappy:p libssh:p gnutls:p curl:p
+
+      - name: Build
+        run: |
+          QEMU_VERSION='${{ inputs.qemu_version }}' \
+          DIST_DIR="$PWD/dist/qemu-3dfx-windows-x64" \
+          bash scripts/build-qemu.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qemu-3dfx-windows-x64-${{ github.sha }}
+          path: dist/qemu-3dfx-windows-x64

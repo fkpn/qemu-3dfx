@@ -5,7 +5,7 @@ using one script, `scripts/build-qemu.sh`, on every host. CI runs the same scrip
 
 | Host            | Status   | Shell                          |
 |-----------------|----------|--------------------------------|
-| Windows x64     | working  | MSYS2 **UCRT64**               |
+| Windows x64     | working  | MSYS2 **UCRT64** (QEMU), **MINGW32** (guest wrappers) |
 | Linux x64       | planned  | bash                           |
 | macOS arm64     | planned  | bash (Homebrew)                |
 
@@ -63,6 +63,26 @@ names the last commit, not your local edits.
 GitHub Actions (`.github/workflows/build-windows.yml`) builds the same thing on
 every push and uploads it as an artifact. *Actions → Build Windows x64 → Run
 workflow* builds another QEMU version on demand.
+
+## Guest wrappers (Windows 9x/2000/XP VMs)
+
+`scripts/build-wrappers.sh` builds GLIDE*.DLL, FXMEMMAP.VXD, FXPTL.SYS and
+OPENGL32.DLL into `dist/wrappers-<commit>/` plus a CD image
+`dist/wrappers-<commit>.iso` with a README on where each file goes.
+
+- **Windows:** MSYS2 **MINGW32** shell (MSYS2 still ships the 32-bit compiler; only
+  `gendef` must come from UCRT64):
+
+  ```sh
+  pacman -S --needed mingw-w64-i686-gcc mingw-w64-i686-binutils \
+    mingw-w64-ucrt-x86_64-tools vim perl xorriso
+  bash scripts/build-wrappers.sh
+  ```
+
+- **Linux:** `apt install gcc-mingw-w64-i686 binutils-mingw-w64-i686 mingw-w64-tools xxd xorriso`,
+  then the same command. CI does this and uploads the wrappers next to QEMU.
+
+Attach the ISO to the VM, e.g. `-drive id=cd,if=none,media=cdrom,file=wrappers-<commit>.iso -device scsi-cd,drive=cd`.
 
 ## Moving to a new QEMU release
 

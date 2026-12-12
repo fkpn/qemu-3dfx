@@ -1,5 +1,8 @@
 name: Build Windows x64
 
+# Host QEMU (Windows x64) and the guest wrappers, both stamped with the same
+# commit id, so the two artifacts of one run always work together.
+
 on:
   push:
     branches: [master, main]
@@ -23,7 +26,7 @@ jobs:
       run:
         shell: msys2 {0}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - uses: msys2/setup-msys2@v2
         with:
@@ -44,7 +47,30 @@ jobs:
           DIST_DIR="$PWD/dist/qemu-3dfx-windows-x64" \
           bash scripts/build-qemu.sh
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: qemu-3dfx-windows-x64-${{ github.sha }}
           path: dist/qemu-3dfx-windows-x64
+
+  guest-wrappers:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install i686 MinGW cross toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            gcc-mingw-w64-i686 binutils-mingw-w64-i686 mingw-w64-tools \
+            xxd xorriso make perl
+
+      - name: Build
+        run: DIST_DIR="$PWD/dist/qemu-3dfx-guest-wrappers" bash scripts/build-wrappers.sh
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: qemu-3dfx-guest-wrappers-${{ github.sha }}
+          path: |
+            dist/qemu-3dfx-guest-wrappers
+            dist/qemu-3dfx-guest-wrappers.iso

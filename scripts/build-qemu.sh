@@ -91,6 +91,17 @@ fi
 msg "Applying qemu-3dfx overlay and patch"
 cp -R "$REPO/qemu-0/hw/3dfx" "$REPO/qemu-1/hw/mesa" "$SRC/hw/"
 (cd "$SRC" && patch -p0 --forward --no-backup-if-mismatch -i "$QEMU_PATCH")
+# General QEMU fixes (not 3dfx specific), applied in name order. A fix that
+# upstream QEMU has since merged no longer applies and is skipped with a note.
+for p in "$REPO"/patches/qemu/*.patch; do
+    [ -f "$p" ] || continue
+    if (cd "$SRC" && patch -p1 --forward --dry-run -s -i "$p" >/dev/null 2>&1); then
+        echo "applying $(basename "$p")"
+        (cd "$SRC" && patch -p1 --forward --no-backup-if-mismatch -s -i "$p")
+    else
+        printf '\033[1;33mskipping %s: does not apply (already upstream?)\033[0m\n' "$(basename "$p")"
+    fi
+done
 (cd "$SRC" && bash "$REPO/scripts/sign_commit" -git="$REPO")
 if [ "$HOST" = windows ]; then
     # Without Developer Mode Windows refuses symlinks (WinError 1314) and QEMU's

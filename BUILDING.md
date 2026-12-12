@@ -15,6 +15,8 @@ using one script, `scripts/build-qemu.sh`, on every host. CI runs the same scrip
 2. `qemu-0/hw/3dfx` and `qemu-1/hw/mesa` are copied into it.
 3. The patch for that QEMU major.minor is applied (`00-qemu111x-mesa-glide.patch`
    for 11.1.x, `00-qemu92x-…` for 9.2.x, …).
+   Then every fix in `patches/qemu/` (general QEMU bug fixes, not 3dfx specific)
+   is applied; one that no longer applies (merged upstream) is skipped.
 4. `scripts/sign_commit` stamps **this repo's short commit id** into QEMU.
 5. QEMU is configured, built and installed into `dist/`.
 6. On Windows the host OpenGLide DLLs (`libglide2x.dll`, `libglide3x.dll`,

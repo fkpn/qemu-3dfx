@@ -1,0 +1,28 @@
+From: qemu-3dfx fork <noreply@users.noreply.github.com>
+Subject: [PATCH] target/i386/emulate: fix expand-down segment limit check
+
+For an expand-down data segment the valid offsets are (limit, max], where
+max is 0xFFFF or 0xFFFFFFFF depending on the B bit.  linearize() rejected
+offsets >= limit, i.e. exactly the valid range, so any emulated MMIO access
+through an expand-down segment (as used by Win9x and DOS extenders) failed
+with "Address exceeds limit (expands down)" and linear_addr() aborted QEMU.
+Reject offsets <= limit instead.
+
+Seen with WHPX on Windows 98 guests (Carmageddon 2).
+
+---
+ target/i386/emulate/x86_helpers.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/target/i386/emulate/x86_helpers.c b/target/i386/emulate/x86_helpers.c
+--- a/target/i386/emulate/x86_helpers.c
++++ b/target/i386/emulate/x86_helpers.c
+@@ -113,7 +113,7 @@
+         limit = x86_segment_limit(&desc);
+ 
+         if (segment_expands_down(desc)) {
+-            if (logical_addr_32b >= limit) {
++            if (logical_addr_32b <= limit) {
+                 error_report("Address exceeds limit (expands down)");
+                 return -1;
+             }

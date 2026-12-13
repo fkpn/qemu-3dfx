@@ -84,6 +84,28 @@ OPENGL32.DLL into `dist/wrappers-<commit>/` plus a CD image
 
 Attach the ISO to the VM, e.g. `-drive id=cd,if=none,media=cdrom,file=wrappers-<commit>.iso -device scsi-cd,drive=cd`.
 
+## WineD3D (Direct3D/DirectDraw in Windows 9x/XP guests)
+
+`scripts/build-wined3d.sh` builds Wine's `ddraw/d3d8/d3d9/wined3d` DLLs with the
+qemu-3dfx hooks from source, using
+[startergo/wined3d-windows](https://github.com/startergo/wined3d-windows) at a pinned
+commit (it uses [crag-hack/wine9x](https://github.com/crag-hack/wine9x) as its
+`wine9x-support` submodule). Run it from MSYS2 **MINGW32**:
+
+```sh
+bash scripts/build-wined3d.sh --pin-toolchain 6.0.4 8.0.2
+```
+
+`--pin-toolchain` installs GCC 14.2 / CRT 12.0, which the DLLs are validated with
+on Win98. That downgrades the MINGW32 gcc (restore with `pacman -Syu`), so CI is
+the easier way: it builds Wine 1.8.7 to 11.0 in parallel, and the
+`qemu-3dfx-guest-iso-<sha>` artifact has the guest wrappers and every WineD3D version
+on one CD image, with install notes in `WINED3D\README.TXT`.
+
+These builds do not announce themselves to the host the way kjliew's closed WineD3D
+builds do, so the host-side hash check (`ATTEST_IV` in `qemu-1/hw/mesa/mesagl_pfn.h`),
+which refuses GL contexts to six specific closed builds, does not affect them.
+
 ## Moving to a new QEMU release
 
 ```sh

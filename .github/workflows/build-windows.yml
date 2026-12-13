@@ -74,3 +74,72 @@ jobs:
           path: |
             dist/qemu-3dfx-guest-wrappers
             dist/qemu-3dfx-guest-wrappers.iso
+
+  wined3d:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        wine: ['1.8.7', '1.9.7', '2.0.5', '3.0.5', '4.12.1', '5.0.5',
+               '6.0.4', '7.0.2', '8.0.2', '9.0.1', '10.0', '11.0']
+    name: wined3d (Wine ${{ matrix.wine }})
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW32
+          update: false
+          install: >-
+            make flex bison wget curl git diffutils python
+
+      - name: Build
+        run: DIST_DIR="$PWD/dist/wined3d" bash scripts/build-wined3d.sh --pin-toolchain '${{ matrix.wine }}'
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: wined3d-${{ matrix.wine }}
+          path: dist/wined3d/${{ matrix.wine }}
+          if-no-files-found: error
+
+  # One CD image for the guest: wrappers + every WineD3D version that built.
+  guest-iso:
+    needs: [guest-wrappers, wined3d]
+    if: ${{ !cancelled() && needs.guest-wrappers.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          name: qemu-3dfx-guest-wrappers-${{ github.sha }}
+          path: in
+
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: wined3d-*
+          path: in/wined3d
+
+      - name: Assemble ISO
+        run: |
+          sudo apt-get install -y --no-install-recommends xorriso >/dev/null
+          REV=$(git rev-parse --short HEAD)
+          G=guest; mkdir -p $G
+          cp -r in/qemu-3dfx-guest-wrappers/. $G/
+          mkdir -p $G/wined3d
+          for d in in/wined3d/wined3d-*; do
+            [ -d "$d" ] && cp -r "$d" "$G/wined3d/${d##*/wined3d-}"
+          done
+          ls $G/wined3d
+          # install notes: every version folder carries the same README.txt
+          for r in $G/wined3d/*/README.txt; do mv "$r" $G/wined3d/README.txt; done
+          xorriso -as mkisofs -quiet -J -r -V "QEMU3DFX_$REV" -o qemu-3dfx-guest-$REV.iso $G
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: qemu-3dfx-guest-iso-${{ github.sha }}
+          path: qemu-3dfx-guest-*.iso

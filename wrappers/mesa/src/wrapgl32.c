@@ -758,15 +758,21 @@ static void emuDeleteVaos(uint32_t n, const uint32_t *vaos)
 /* buffer (re)specified by glBufferData/glBufferStorage */
 static void emuBufData(uint32_t tgt, uint32_t size, const void *data)
 {
-    int i = emuBufFind(emuBindGet(tgt));
+    int i = ((tgt == GL_ARRAY_BUFFER) || (tgt == GL_ELEMENT_ARRAY_BUFFER))?
+        emuBufGet(emuBindGet(tgt)):emuBufFind(emuBindGet(tgt));
     if (i < 0)
         return;
     emuBuf[i].mapped = 0;
     emuBuf[i].validLen = 0;
-    if (data && emuBufGrow(i, size)) {
+    if (bufoEmuOff || !emuBufGrow(i, size))
+        return;
+    /* contents of a buffer specified without data are undefined: the
+     * shadow holds zeroes, so reads need not fetch them from the host */
+    if (data)
         memcpy(emuBuf[i].buf, data, size);
-        emuBuf[i].validLen = size;
-    }
+    else
+        memset(emuBuf[i].buf, 0, size);
+    emuBuf[i].validLen = size;
 }
 /* application glBufferSubData: keep the shadow current */
 static void emuBufSubData(uint32_t tgt, uint32_t offst, uint32_t size, const void *data)
@@ -785,17 +791,61 @@ static void emuBufSubData(uint32_t tgt, uint32_t offst, uint32_t size, const voi
 }
 void PT_CALL glBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3);
 void PT_CALL glGetBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3);
-static void emuMapUpload(uint32_t tgt, uint32_t offst, uint8_t *src, uint32_t len)
+/*
+ * glBufferSubData without a round trip: the data is copied into the FIFO
+ * data area and the call queued with a NULL pointer, which the host reads
+ * as "data follows in the FIFO". Too large or no room: synchronous path.
+ */
+static int emuBufSubQueue(int FEnum, uint32_t tgt, uint32_t offst, uint32_t len, uint32_t src)
 {
     uint32_t numData = (len + 3) >> 2;
-    if (!len)
-        return;
-    if ((len <= EMU_MAP_FIFO_MAX) && ((mdata[0] + numData + 2) < MAX_DATA) && ((mfifo[0] + 5) < MAX_FIFO)) {
-        fifoAddData(0, (uint32_t)src, len);
-        pt[1] = tgt; pt[2] = offst; pt[3] = len; pt[4] = 0;
-        pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBufferSubData, 4);
-    }
-    else
+    if (bufoEmuOff || !len || !src || (len > EMU_MAP_FIFO_MAX)
+        || ((mdata[0] + numData + 2) >= MAX_DATA) || ((mfifo[0] + 5) >= MAX_FIFO))
+        return 0;
+    fifoAddData(0, src, len);
+    pt[1] = tgt; pt[2] = offst; pt[3] = len; pt[4] = 0;
+    pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum, 4);
+    return 1;
+}
+/*
+ * glGetBufferSubData from the shadow. WineD3D downloads a buffer it has
+ * just uploaded (to keep a system memory copy) around every draw; from
+ * the host each download is a round trip that also waits for the GPU.
+ * Every host-side write to a buffer drops the shadow (maps, copies,
+ * clears, pixel pack readbacks, query results, transform feedback,
+ * compute, DSA updates), so a valid shadow equals the host contents.
+ */
+static int emuBufRead(uint32_t tgt, uint32_t offst, uint32_t len, uint32_t dst)
+{
+    int i;
+    if (bufoEmuOff || !len || !dst || ((offst + len) < offst))
+        return 0;
+    i = emuBufFind(emuBindGet(tgt));
+    if ((i < 0) || emuBuf[i].mapped || ((offst + len) > emuBuf[i].validLen))
+        return 0;
+    memcpy((void *)dst, emuBuf[i].buf + offst, len);
+    return 1;
+}
+static void emuDropAll(void)
+{
+    for (int i = 0; i < EMU_BUF_SLOTS; i++)
+        emuBuf[i].validLen = 0;
+}
+static void emuPackDrop(void)
+{
+    if (pixPackBuf)
+        emuBufDrop(pixPackBuf, 0);
+    emuBufDrop(emuBindGet(GL_PIXEL_PACK_BUFFER), 0);
+}
+static void emuQueryDrop(void)
+{
+    if (queryBuf)
+        emuBufDrop(queryBuf, 0);
+    emuBufDrop(emuBindGet(GL_QUERY_BUFFER), 0);
+}
+static void emuMapUpload(uint32_t tgt, uint32_t offst, uint8_t *src, uint32_t len)
+{
+    if (len)
         glBufferSubData(tgt, offst, len, (uint32_t)src);
 }
 static void *emuMapRange(uint32_t tgt, uint32_t offst, uint32_t len, uint32_t acc)
@@ -1025,6 +1075,7 @@ void PT_CALL glBeginQueryIndexed(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBeginQueryIndexed, 3);
 }
 void PT_CALL glBeginTransformFeedback(uint32_t arg0) {
+    emuDropAll();
     pt[1] = arg0; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBeginTransformFeedback, 1);
 }
@@ -1474,6 +1525,7 @@ void PT_CALL glBufferData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t 
     else *pt0 = FEnum_glBufferData;
 }
 void PT_CALL glBufferDataARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufData(arg0, arg1, (const void *)arg2);
     if (arg2)
         FBTMMCPY(&fbtm[(MGLFBT_SIZE - ALIGNED(arg1)) >> 2], (unsigned char *)arg2, arg1);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
@@ -1508,6 +1560,8 @@ void PT_CALL glBufferStorageMemEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, 
 }
 void PT_CALL glBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
     emuBufSubData(arg0, arg1, arg2, (const void *)arg3);
+    if (emuBufSubQueue(FEnum_glBufferSubData, arg0, arg1, arg2, arg3))
+        return;
     uint32_t offst = arg1, remain = arg2, ptr = arg3;
     while(remain) {
         uint32_t chunk = (remain > (MGLFBT_SIZE - PAGE_SIZE))? (MGLFBT_SIZE - PAGE_SIZE):remain;
@@ -1520,6 +1574,9 @@ void PT_CALL glBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32
     }
 }
 void PT_CALL glBufferSubDataARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufSubData(arg0, arg1, arg2, (const void *)arg3);
+    if (emuBufSubQueue(FEnum_glBufferSubDataARB, arg0, arg1, arg2, arg3))
+        return;
     uint32_t offst = arg1, remain = arg2, ptr = arg3;
     while(remain) {
         uint32_t chunk = (remain > (MGLFBT_SIZE - PAGE_SIZE))? (MGLFBT_SIZE - PAGE_SIZE):remain;
@@ -1660,24 +1717,28 @@ void PT_CALL glClearIndex(uint32_t arg0) {
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glClearIndex, 1);
 }
 void PT_CALL glClearNamedBufferData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
+    emuBufDrop(arg0, 0);
     if (arg4)
         fifoAddData(0, arg4, ALIGNED(1));
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glClearNamedBufferData, 5);
 }
 void PT_CALL glClearNamedBufferDataEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
+    emuBufDrop(arg0, 0);
     if (arg4)
         fifoAddData(0, arg4, ALIGNED(1));
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glClearNamedBufferDataEXT, 5);
 }
 void PT_CALL glClearNamedBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6) {
+    emuBufDrop(arg0, 0);
     if (arg6)
         fifoAddData(0, arg6, ALIGNED(1));
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; pt[7] = arg6; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glClearNamedBufferSubData, 7);
 }
 void PT_CALL glClearNamedBufferSubDataEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6) {
+    emuBufDrop(arg0, 0);
     if (arg6)
         fifoAddData(0, arg6, ALIGNED(1));
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; pt[7] = arg6; 
@@ -2431,6 +2492,7 @@ void PT_CALL glCopyMultiTexSubImage3DEXT(uint32_t arg0, uint32_t arg1, uint32_t 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glCopyMultiTexSubImage3DEXT;
 }
 void PT_CALL glCopyNamedBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
+    emuBufDrop(arg1, 0);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glCopyNamedBufferSubData;
 }
@@ -3016,14 +3078,17 @@ void PT_CALL glDisablei(uint32_t arg0, uint32_t arg1) {
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glDisablei, 2);
 }
 void PT_CALL glDispatchCompute(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuDropAll();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glDispatchCompute;
 }
 void PT_CALL glDispatchComputeGroupSizeARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5) {
+    emuDropAll();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glDispatchComputeGroupSizeARB;
 }
 void PT_CALL glDispatchComputeIndirect(uint32_t arg0) {
+    emuDropAll();
     pt[1] = arg0; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glDispatchComputeIndirect;
 }
@@ -4509,6 +4574,8 @@ void PT_CALL glGetBufferPointervARB(uint32_t arg0, uint32_t arg1, uint32_t arg2)
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetBufferPointervARB;
 }
 void PT_CALL glGetBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    if (emuBufRead(arg0, arg1, arg2, arg3))
+        return;
     uint32_t offst = arg1, remain = arg2, ptr = arg3;
     while(remain) {
         uint32_t chunk = (remain > (MGLFBT_SIZE - PAGE_SIZE))? (MGLFBT_SIZE - PAGE_SIZE):remain;
@@ -4519,8 +4586,12 @@ void PT_CALL glGetBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uin
         ptr += chunk;
         remain -= chunk;
     }
+    /* keep what the host returned */
+    emuBufSubData(arg0, arg1, arg2, (const void *)arg3);
 }
 void PT_CALL glGetBufferSubDataARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    if (emuBufRead(arg0, arg1, arg2, arg3))
+        return;
     uint32_t offst = arg1, remain = arg2, ptr = arg3;
     while(remain) {
         uint32_t chunk = (remain > (MGLFBT_SIZE - PAGE_SIZE))? (MGLFBT_SIZE - PAGE_SIZE):remain;
@@ -4531,6 +4602,8 @@ void PT_CALL glGetBufferSubDataARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, 
         ptr += chunk;
         remain -= chunk;
     }
+    /* keep what the host returned */
+    emuBufSubData(arg0, arg1, arg2, (const void *)arg3);
 }
 void PT_CALL glGetClipPlane(uint32_t arg0, uint32_t arg1) {
     pt[1] = arg0; pt[2] = arg1; 
@@ -4625,6 +4698,7 @@ void PT_CALL glGetCompressedMultiTexImageEXT(uint32_t arg0, uint32_t arg1, uint3
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetCompressedMultiTexImageEXT;
 }
 void PT_CALL glGetCompressedTexImage(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetCompressedTexImage;
     if (pixPackBuf == 0)
@@ -4637,6 +4711,7 @@ void PT_CALL glGetCompressedTexImageARB(uint32_t arg0, uint32_t arg1, uint32_t a
         FBTMMCPY((unsigned char *)arg2, &fbtm[ALIGNED(1) >> 2], fbtm[0]);
 }
 void PT_CALL glGetCompressedTextureImage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetCompressedTextureImage;
 }
@@ -4645,6 +4720,7 @@ void PT_CALL glGetCompressedTextureImageEXT(uint32_t arg0, uint32_t arg1, uint32
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetCompressedTextureImageEXT;
 }
 void PT_CALL glGetCompressedTextureSubImage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6, uint32_t arg7, uint32_t arg8, uint32_t arg9) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; pt[7] = arg6; pt[8] = arg7; pt[9] = arg8; pt[10] = arg9; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetCompressedTextureSubImage;
 }
@@ -5604,6 +5680,7 @@ void PT_CALL glGetQueryIndexediv(uint32_t arg0, uint32_t arg1, uint32_t arg2, ui
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryIndexediv;
 }
 void PT_CALL glGetQueryObjecti64v(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuQueryDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryObjecti64v;
     if (queryBuf == 0) {
@@ -5613,6 +5690,7 @@ void PT_CALL glGetQueryObjecti64v(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
     }
 }
 void PT_CALL glGetQueryObjecti64vEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuQueryDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryObjecti64vEXT;
     if (queryBuf == 0) {
@@ -5622,6 +5700,7 @@ void PT_CALL glGetQueryObjecti64vEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2
     }
 }
 void PT_CALL glGetQueryObjectiv(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuQueryDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryObjectiv;
     if (queryBuf == 0) {
@@ -5631,6 +5710,7 @@ void PT_CALL glGetQueryObjectiv(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
     }
 }
 void PT_CALL glGetQueryObjectivARB(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuQueryDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryObjectivARB;
     if (queryBuf == 0) {
@@ -5640,6 +5720,7 @@ void PT_CALL glGetQueryObjectivARB(uint32_t arg0, uint32_t arg1, uint32_t arg2) 
     }
 }
 void PT_CALL glGetQueryObjectui64v(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuQueryDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryObjectui64v;
     if (queryBuf == 0) {
@@ -5649,6 +5730,7 @@ void PT_CALL glGetQueryObjectui64v(uint32_t arg0, uint32_t arg1, uint32_t arg2) 
     }
 }
 void PT_CALL glGetQueryObjectui64vEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuQueryDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryObjectui64vEXT;
     if (queryBuf == 0) {
@@ -5658,6 +5740,7 @@ void PT_CALL glGetQueryObjectui64vEXT(uint32_t arg0, uint32_t arg1, uint32_t arg
     }
 }
 void PT_CALL glGetQueryObjectuiv(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuQueryDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryObjectuiv;
     if (queryBuf == 0) {
@@ -5667,6 +5750,7 @@ void PT_CALL glGetQueryObjectuiv(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
     }
 }
 void PT_CALL glGetQueryObjectuivARB(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    emuQueryDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetQueryObjectuivARB;
     if (queryBuf == 0) {
@@ -5907,6 +5991,7 @@ void PT_CALL glGetTexGenxvOES(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetTexGenxvOES;
 }
 void PT_CALL glGetTexImage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetTexImage;
     if (pixPackBuf == 0)
@@ -5977,6 +6062,7 @@ void PT_CALL glGetTextureHandleNV(uint32_t arg0) {
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetTextureHandleNV;
 }
 void PT_CALL glGetTextureImage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetTextureImage;
 }
@@ -6041,6 +6127,7 @@ void PT_CALL glGetTextureSamplerHandleNV(uint32_t arg0, uint32_t arg1) {
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetTextureSamplerHandleNV;
 }
 void PT_CALL glGetTextureSubImage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6, uint32_t arg7, uint32_t arg8, uint32_t arg9, uint32_t arg10, uint32_t arg11) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; pt[7] = arg6; pt[8] = arg7; pt[9] = arg8; pt[10] = arg9; pt[11] = arg10; pt[12] = arg11; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetTextureSubImage;
 }
@@ -6386,10 +6473,12 @@ void PT_CALL glGetnColorTableARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, ui
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetnColorTableARB;
 }
 void PT_CALL glGetnCompressedTexImage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetnCompressedTexImage;
 }
 void PT_CALL glGetnCompressedTexImageARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetnCompressedTexImageARB;
 }
@@ -6482,10 +6571,12 @@ void PT_CALL glGetnSeparableFilterARB(uint32_t arg0, uint32_t arg1, uint32_t arg
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetnSeparableFilterARB;
 }
 void PT_CALL glGetnTexImage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetnTexImage;
 }
 void PT_CALL glGetnTexImageARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glGetnTexImageARB;
 }
@@ -7337,6 +7428,7 @@ void PT_CALL glMapGrid2xOES(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMapGrid2xOES;
 }
 void * PT_CALL glMapNamedBuffer(uint32_t arg0, uint32_t arg1) {
+    emuBufDrop(arg0, 0);
     uint32_t szBuf;
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMapNamedBuffer;
@@ -7344,6 +7436,7 @@ void * PT_CALL glMapNamedBuffer(uint32_t arg0, uint32_t arg1) {
     return (void *)&fbtm[(MGLFBT_SIZE - ALIGNED(szBuf)) >> 2];
 }
 void * PT_CALL glMapNamedBufferEXT(uint32_t arg0, uint32_t arg1) {
+    emuBufDrop(arg0, 0);
     uint32_t szBuf;
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMapNamedBufferEXT;
@@ -7351,6 +7444,7 @@ void * PT_CALL glMapNamedBufferEXT(uint32_t arg0, uint32_t arg1) {
     return (void *)&fbtm[(MGLFBT_SIZE - ALIGNED(szBuf)) >> 2];
 }
 void * PT_CALL glMapNamedBufferRange(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufDrop(arg0, 0);
     uint32_t szBuf;
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMapNamedBufferRange;
@@ -7358,6 +7452,7 @@ void * PT_CALL glMapNamedBufferRange(uint32_t arg0, uint32_t arg1, uint32_t arg2
     return (void *)&fbtm[(MGLFBT_SIZE - ALIGNED(szBuf)) >> 2];
 }
 void * PT_CALL glMapNamedBufferRangeEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufDrop(arg0, 0);
     uint32_t szBuf;
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMapNamedBufferRangeEXT;
@@ -7551,6 +7646,7 @@ void PT_CALL glMaxShaderCompilerThreadsKHR(uint32_t arg0) {
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMaxShaderCompilerThreadsKHR;
 }
 void PT_CALL glMemoryBarrier(uint32_t arg0) {
+    emuDropAll();
     pt[1] = arg0; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMemoryBarrier;
 }
@@ -8273,12 +8369,14 @@ void PT_CALL glNamedBufferAttachMemoryNV(uint32_t arg0, uint32_t arg1, uint32_t 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glNamedBufferAttachMemoryNV;
 }
 void PT_CALL glNamedBufferData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufDrop(arg0, 0);
     if (arg2)
         FBTMMCPY(&fbtm[(MGLFBT_SIZE - ALIGNED(arg1)) >> 2], (unsigned char *)arg2, arg1);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glNamedBufferData;
 }
 void PT_CALL glNamedBufferDataEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufDrop(arg0, 0);
     if (arg2)
         FBTMMCPY(&fbtm[(MGLFBT_SIZE - ALIGNED(arg1)) >> 2], (unsigned char *)arg2, arg1);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
@@ -8293,12 +8391,14 @@ void PT_CALL glNamedBufferPageCommitmentEXT(uint32_t arg0, uint32_t arg1, uint32
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glNamedBufferPageCommitmentEXT;
 }
 void PT_CALL glNamedBufferStorage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufDrop(arg0, 0);
     if (arg2)
         FBTMMCPY(&fbtm[(MGLFBT_SIZE - ALIGNED(arg1)) >> 2], (unsigned char *)arg2, arg1);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glNamedBufferStorage;
 }
 void PT_CALL glNamedBufferStorageEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufDrop(arg0, 0);
     if (arg2)
         FBTMMCPY(&fbtm[(MGLFBT_SIZE - ALIGNED(arg1)) >> 2], (unsigned char *)arg2, arg1);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
@@ -8313,6 +8413,7 @@ void PT_CALL glNamedBufferStorageMemEXT(uint32_t arg0, uint32_t arg1, uint32_t a
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glNamedBufferStorageMemEXT;
 }
 void PT_CALL glNamedBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufDrop(arg0, 0);
     uint32_t offst = arg1, remain = arg2, ptr = arg3;
     while(remain) {
         uint32_t chunk = (remain > (MGLFBT_SIZE - PAGE_SIZE))? (MGLFBT_SIZE - PAGE_SIZE):remain;
@@ -8325,6 +8426,7 @@ void PT_CALL glNamedBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, u
     }
 }
 void PT_CALL glNamedBufferSubDataEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufDrop(arg0, 0);
     uint32_t offst = arg1, remain = arg2, ptr = arg3;
     while(remain) {
         uint32_t chunk = (remain > (MGLFBT_SIZE - PAGE_SIZE))? (MGLFBT_SIZE - PAGE_SIZE):remain;
@@ -9995,6 +10097,7 @@ void PT_CALL glReadInstrumentsSGIX(uint32_t arg0) {
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glReadInstrumentsSGIX;
 }
 void PT_CALL glReadPixels(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; pt[7] = arg6; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glReadPixels;
     if (pixPackBuf == 0) {
@@ -10004,10 +10107,12 @@ void PT_CALL glReadPixels(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t 
     }
 }
 void PT_CALL glReadnPixels(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6, uint32_t arg7) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; pt[7] = arg6; pt[8] = arg7; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glReadnPixels;
 }
 void PT_CALL glReadnPixelsARB(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6, uint32_t arg7) {
+    emuPackDrop();
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; pt[7] = arg6; pt[8] = arg7; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glReadnPixelsARB;
 }

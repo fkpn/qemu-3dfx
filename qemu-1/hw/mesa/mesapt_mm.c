@@ -379,6 +379,7 @@ static struct {
     int64_t t0;
     uint32_t wr, rd, swaps, sync[FEnum_zzMGLFuncEnum_max], woff[0x400];
     uint32_t lost, mcdrv, rcval[4], rccnt[4];
+    int64_t busy_ns;
 } ptstat = { .on = -1 };
 
 static void ptstat_account(int write, hwaddr addr, uint64_t val, MesaPTState *s)
@@ -423,6 +424,9 @@ static void ptstat_account(int write, hwaddr addr, uint64_t val, MesaPTState *s)
         fprintf(stderr, "ptstat: %.1f fps, exits/frame %u (writes %u reads %u), sync calls/frame %u\n",
                 ptstat.swaps / secs, (ptstat.wr + ptstat.rd) / frames,
                 ptstat.wr / frames, ptstat.rd / frames, total / frames);
+        fprintf(stderr, "ptstat: host busy in guest calls %.0f ms/s (%.0f%%), glFlush %.1f/s\n",
+                ptstat.busy_ns / 1e6 / secs, ptstat.busy_ns / 1e7 / secs,
+                ptstat.sync[FEnum_glFlush] / secs);
         for (int n = 0; n < 12; n++) {
             int top = -1;
             for (int i = 0; i < FEnum_zzMGLFuncEnum_max; i++)
@@ -454,6 +458,7 @@ static void ptstat_account(int write, hwaddr addr, uint64_t val, MesaPTState *s)
         memset(ptstat.woff, 0, sizeof(ptstat.woff));
         memset(ptstat.sync, 0, sizeof(ptstat.sync));
         ptstat.wr = ptstat.rd = ptstat.swaps = 0;
+        ptstat.busy_ns = 0;
         ptstat.t0 = now;
     }
 }
@@ -2312,11 +2317,24 @@ static void ContextCreateCommon(MesaPTState *s)
     ImplMesaGLReset();
 }
 
+static void mesapt_write_impl(void *opaque, hwaddr addr, uint64_t val, unsigned size);
 static void mesapt_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    int64_t t;
+    ptstat_account(1, addr, val, opaque);
+    if (!ptstat.on) {
+        mesapt_write_impl(opaque, addr, val, size);
+        return;
+    }
+    t = get_clock();
+    mesapt_write_impl(opaque, addr, val, size);
+    ptstat.busy_ns += get_clock() - t;
+}
+
+static void mesapt_write_impl(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     COMMIT_SIGN;
     MesaPTState *s = opaque;
-    ptstat_account(1, addr, val, s);
 
     if (addr == 0xFBC) {
         switch (val) {

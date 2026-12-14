@@ -6,6 +6,7 @@
 #include <windows.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 
 #include "fxlib.h"
 #include "mglfuncs.h"
@@ -469,7 +470,7 @@ struct mglOptions {
     int vsyncOff;
     int xstrYear;
 };
-static int alphaCur, swapCur, swapFps, texClampFix;
+static int alphaCur, swapCur, swapFps, texClampFix, bufoEmuOff, mcSkipOff;
 static int parse_value(const char *str, const char *tok, int *val)
 {
     int ret = (memcmp(str, tok, strlen(tok)))? 0:1;
@@ -543,6 +544,10 @@ static void parse_options(struct mglOptions *opt)
             swapCur = ((i == 1) && v)? 0:swapCur;
             i = parse_value(line, "FpsLimit,", &v);
             swapFps = (i == 1)? (v & 0x7FU):swapFps;
+            i = parse_value(line, "BufOMapEmuOff,", &v);
+            bufoEmuOff = ((i == 1) && v)? 1:bufoEmuOff;
+            i = parse_value(line, "MakeCurrentSkipOff,", &v);
+            mcSkipOff = ((i == 1) && v)? 1:mcSkipOff;
         }
         fclose(f);
     }
@@ -554,6 +559,298 @@ static void parse_options(struct mglOptions *opt)
         fifoAddEntry(&pt[1], _func, _nargs); \
     else *pt0 = _func \
 
+
+/*
+ * Emulated write-only buffer mappings.
+ *
+ * WineD3D maps a streaming vertex buffer for writing for nearly every draw.
+ * A host-side map needs a synchronous round trip (several VM exits) to get
+ * the pointer back. Instead the wrapper keeps a guest shadow copy of each
+ * buffer object it maps for writing and returns a pointer into it; written
+ * ranges are queued as FIFO uploads (glBufferSubData with a NULL pointer,
+ * data in the FIFO data area) at glFlushMappedBufferRange/glUnmapBuffer.
+ *
+ * A map that does not invalidate must keep the bytes the application does
+ * not write, so the shadow tracks how much of the buffer it holds
+ * (validLen). Missing contents are fetched from the host once; writes the
+ * guest cannot follow (host maps, buffer copies, clears) drop the shadow.
+ * Buffer bindings are tracked per target; GL_ELEMENT_ARRAY_BUFFER is
+ * vertex array state, so it is tracked per vertex array object. A binding
+ * the wrapper does not know takes the original host path.
+ */
+#ifndef GL_MAP_READ_BIT
+#define GL_MAP_READ_BIT             0x0001
+#define GL_MAP_WRITE_BIT            0x0002
+#define GL_MAP_INVALIDATE_RANGE_BIT 0x0004
+#define GL_MAP_INVALIDATE_BUFFER_BIT 0x0008
+#define GL_MAP_FLUSH_EXPLICIT_BIT   0x0010
+#endif
+#ifndef GL_ELEMENT_ARRAY_BUFFER
+#define GL_ELEMENT_ARRAY_BUFFER     0x8893
+#endif
+#define EMU_BIND_SLOTS  32
+#define EMU_VAO_SLOTS   64
+#define EMU_BUF_SLOTS   256
+#define EMU_MAP_FIFO_MAX (4 << 20)
+#define EMU_BUF_MAX     (64 << 20)
+static struct { uint32_t tgt, name; } emuBind[EMU_BIND_SLOTS];
+static struct { uint32_t vao, elem, known; } emuVao[EMU_VAO_SLOTS];
+static uint32_t emuCurVao, emuElem, emuElemKnown = 1, emuVaoLost;
+static struct {
+    uint32_t name, cap, validLen, mapped, moff, mlen, macc;
+    uint8_t *raw, *buf;
+} emuBuf[EMU_BUF_SLOTS];
+
+static void emuVaoSave(void)
+{
+    int i, free_slot = -1;
+    for (i = 0; i < EMU_VAO_SLOTS; i++) {
+        if (emuVao[i].known && (emuVao[i].vao == emuCurVao))
+            break;
+        if (!emuVao[i].known && (free_slot < 0))
+            free_slot = i;
+    }
+    if (i == EMU_VAO_SLOTS)
+        i = free_slot;
+    if (i < 0)
+        emuVaoLost = 1;
+    else {
+        emuVao[i].vao = emuCurVao;
+        emuVao[i].elem = emuElem;
+        emuVao[i].known = emuElemKnown;
+    }
+}
+static void emuVaoBind(uint32_t vao)
+{
+    emuVaoSave();
+    emuCurVao = vao;
+    emuElem = 0;
+    for (int i = 0; i < EMU_VAO_SLOTS; i++) {
+        if (emuVao[i].known && (emuVao[i].vao == vao)) {
+            emuElem = emuVao[i].elem;
+            emuElemKnown = 1;
+            return;
+        }
+    }
+    /* A VAO not in the table is new (no element buffer), unless the table
+     * lost entries: then its element buffer is unknown until rebound. */
+    emuElemKnown = !emuVaoLost;
+}
+static void emuBindSet(uint32_t tgt, uint32_t name)
+{
+    int i, free_slot = -1;
+    if (tgt == GL_ELEMENT_ARRAY_BUFFER) {
+        emuElem = name;
+        emuElemKnown = 1;
+        return;
+    }
+    for (i = 0; i < EMU_BIND_SLOTS; i++) {
+        if (emuBind[i].tgt == tgt) {
+            emuBind[i].name = name;
+            return;
+        }
+        if (!emuBind[i].tgt && (free_slot < 0))
+            free_slot = i;
+    }
+    if (free_slot >= 0) {
+        emuBind[free_slot].tgt = tgt;
+        emuBind[free_slot].name = name;
+    }
+}
+static uint32_t emuBindGet(uint32_t tgt)
+{
+    if (tgt == GL_ELEMENT_ARRAY_BUFFER)
+        return (emuElemKnown)? emuElem:0;
+    for (int i = 0; i < EMU_BIND_SLOTS; i++)
+        if (emuBind[i].tgt == tgt)
+            return emuBind[i].name;
+    return 0;
+}
+/* lost: switched to a context whose binding state the wrapper has not seen */
+static void emuBindReset(int lost)
+{
+    memset(emuBind, 0, sizeof(emuBind));
+    memset(emuVao, 0, sizeof(emuVao));
+    emuCurVao = 0;
+    emuElem = 0;
+    emuElemKnown = !lost;
+    emuVaoLost = lost;
+}
+static int emuBufFind(uint32_t name)
+{
+    static int last;
+    if (!name)
+        return -1;
+    if (emuBuf[last].name == name)
+        return last;
+    for (int i = 0; i < EMU_BUF_SLOTS; i++)
+        if (emuBuf[i].name == name)
+            return (last = i);
+    return -1;
+}
+static int emuBufGet(uint32_t name)
+{
+    int i = emuBufFind(name);
+    if ((i < 0) && name) {
+        for (i = 0; i < EMU_BUF_SLOTS; i++) {
+            if (!emuBuf[i].name) {
+                emuBuf[i].name = name;
+                emuBuf[i].validLen = 0;
+                emuBuf[i].mapped = 0;
+                return i;
+            }
+        }
+        return -1;
+    }
+    return i;
+}
+static int emuBufGrow(int i, uint32_t size)
+{
+    uint8_t *raw, *buf;
+    if (emuBuf[i].cap >= size)
+        return 1;
+    if (size > EMU_BUF_MAX)
+        return 0;
+    size = (size + 0xFFF) & ~0xFFFU;
+    raw = malloc(size + 64);
+    if (!raw)
+        return 0;
+    /* WineD3D drops the buffer object for pointers not 16-byte aligned */
+    buf = (uint8_t *)(((uintptr_t)raw + 31) & ~(uintptr_t)31);
+    if (emuBuf[i].validLen)
+        memcpy(buf, emuBuf[i].buf, emuBuf[i].validLen);
+    free(emuBuf[i].raw);
+    emuBuf[i].raw = raw;
+    emuBuf[i].buf = buf;
+    emuBuf[i].cap = size;
+    return 1;
+}
+static void emuBufDrop(uint32_t name, uint32_t from)
+{
+    int i = emuBufFind(name);
+    if ((i >= 0) && (emuBuf[i].validLen > from))
+        emuBuf[i].validLen = from;
+}
+static void emuMapDelete(uint32_t n, const uint32_t *names)
+{
+    for (uint32_t k = 0; k < n; k++) {
+        int i = emuBufFind(names[k]);
+        if (i >= 0) {
+            free(emuBuf[i].raw);
+            memset(&emuBuf[i], 0, sizeof(emuBuf[i]));
+        }
+        for (i = 0; i < EMU_BIND_SLOTS; i++)
+            if (emuBind[i].name == names[k])
+                emuBind[i].name = 0;
+        for (i = 0; i < EMU_VAO_SLOTS; i++)
+            if (emuVao[i].elem == names[k])
+                emuVao[i].elem = 0;
+        emuElem = (emuElem == names[k])? 0:emuElem;
+    }
+}
+static void emuDeleteVaos(uint32_t n, const uint32_t *vaos)
+{
+    for (uint32_t k = 0; k < n; k++)
+        for (int i = 0; i < EMU_VAO_SLOTS; i++)
+            if (emuVao[i].known && (emuVao[i].vao == vaos[k]))
+                emuVao[i].known = 0;
+}
+/* buffer (re)specified by glBufferData/glBufferStorage */
+static void emuBufData(uint32_t tgt, uint32_t size, const void *data)
+{
+    int i = emuBufFind(emuBindGet(tgt));
+    if (i < 0)
+        return;
+    emuBuf[i].mapped = 0;
+    emuBuf[i].validLen = 0;
+    if (data && emuBufGrow(i, size)) {
+        memcpy(emuBuf[i].buf, data, size);
+        emuBuf[i].validLen = size;
+    }
+}
+/* application glBufferSubData: keep the shadow current */
+static void emuBufSubData(uint32_t tgt, uint32_t offst, uint32_t size, const void *data)
+{
+    int i = emuBufFind(emuBindGet(tgt));
+    if ((i < 0) || !data || (offst > emuBuf[i].validLen))
+        return;
+    if (!emuBufGrow(i, offst + size)) {
+        emuBuf[i].validLen = offst;
+        return;
+    }
+    if ((emuBuf[i].buf + offst) != (const uint8_t *)data)
+        memcpy(emuBuf[i].buf + offst, data, size);
+    if ((offst + size) > emuBuf[i].validLen)
+        emuBuf[i].validLen = offst + size;
+}
+void PT_CALL glBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3);
+void PT_CALL glGetBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3);
+static void emuMapUpload(uint32_t tgt, uint32_t offst, uint8_t *src, uint32_t len)
+{
+    uint32_t numData = (len + 3) >> 2;
+    if (!len)
+        return;
+    if ((len <= EMU_MAP_FIFO_MAX) && ((mdata[0] + numData + 2) < MAX_DATA) && ((mfifo[0] + 5) < MAX_FIFO)) {
+        fifoAddData(0, (uint32_t)src, len);
+        pt[1] = tgt; pt[2] = offst; pt[3] = len; pt[4] = 0;
+        pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBufferSubData, 4);
+    }
+    else
+        glBufferSubData(tgt, offst, len, (uint32_t)src);
+}
+static void *emuMapRange(uint32_t tgt, uint32_t offst, uint32_t len, uint32_t acc)
+{
+    int i;
+    uint32_t name = emuBindGet(tgt), end = offst + len;
+    if (bufoEmuOff || !name || !len || ((acc & (GL_MAP_READ_BIT | GL_MAP_WRITE_BIT)) != GL_MAP_WRITE_BIT))
+        return 0;
+    i = emuBufGet(name);
+    if ((i < 0) || emuBuf[i].mapped || !emuBufGrow(i, end))
+        return 0;
+    if (acc & (GL_MAP_INVALIDATE_RANGE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT)) {
+        /* old contents of the range are undefined: nothing to fetch */
+        if ((offst <= emuBuf[i].validLen) && (end > emuBuf[i].validLen))
+            emuBuf[i].validLen = end;
+    }
+    else if (end > emuBuf[i].validLen) {
+        /* unwritten bytes must keep the buffer's contents: fetch once */
+        uint32_t from = emuBuf[i].validLen;
+        glGetBufferSubData(tgt, from, end - from, (uint32_t)(emuBuf[i].buf + from));
+        emuBuf[i].validLen = end;
+    }
+    emuBuf[i].mapped = 1;
+    emuBuf[i].moff = offst;
+    emuBuf[i].mlen = len;
+    emuBuf[i].macc = acc;
+    return emuBuf[i].buf + offst;
+}
+static int emuMapFind(uint32_t tgt)
+{
+    int i = emuBufFind(emuBindGet(tgt));
+    return ((i >= 0) && emuBuf[i].mapped)? i:-1;
+}
+static int emuUnmap(uint32_t tgt)
+{
+    int i = emuMapFind(tgt);
+    if (i < 0)
+        return 0;
+    if (!(emuBuf[i].macc & GL_MAP_FLUSH_EXPLICIT_BIT))
+        emuMapUpload(tgt, emuBuf[i].moff, emuBuf[i].buf + emuBuf[i].moff, emuBuf[i].mlen);
+    emuBuf[i].mapped = 0;
+    return 1;
+}
+static int emuFlush(uint32_t tgt, uint32_t offst, uint32_t len)
+{
+    int i = emuMapFind(tgt);
+    if (i < 0)
+        return 0;
+    if (offst < emuBuf[i].mlen) {
+        len = ((offst + len) > emuBuf[i].mlen)? (emuBuf[i].mlen - offst):len;
+        emuMapUpload(tgt, emuBuf[i].moff + offst,
+            emuBuf[i].buf + emuBuf[i].moff + offst, len);
+    }
+    return 1;
+}
 
 /* Start - generated by mstub_genfunc */
 
@@ -760,6 +1057,7 @@ void PT_CALL glBindAttribLocationARB(uint32_t arg0, uint32_t arg1, uint32_t arg2
 void PT_CALL glBindBuffer(uint32_t arg0, uint32_t arg1) {
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBindBuffer, 2);
+    emuBindSet(arg0, arg1);
     pixPackBuf = (arg0 == GL_PIXEL_PACK_BUFFER)? arg1:pixPackBuf;
     pixUnpackBuf = (arg0 == GL_PIXEL_UNPACK_BUFFER)? arg1:pixUnpackBuf;
     queryBuf = (arg0 == GL_QUERY_BUFFER)? arg1:queryBuf;
@@ -775,6 +1073,7 @@ void PT_CALL glBindBuffer(uint32_t arg0, uint32_t arg1) {
 void PT_CALL glBindBufferARB(uint32_t arg0, uint32_t arg1) {
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBindBufferARB, 2);
+    emuBindSet(arg0, arg1);
     pixPackBuf = (arg0 == GL_PIXEL_PACK_BUFFER)? arg1:pixPackBuf;
     pixUnpackBuf = (arg0 == GL_PIXEL_UNPACK_BUFFER)? arg1:pixUnpackBuf;
     queryBuf = (arg0 == GL_QUERY_BUFFER)? arg1:queryBuf;
@@ -790,10 +1089,12 @@ void PT_CALL glBindBufferARB(uint32_t arg0, uint32_t arg1) {
 void PT_CALL glBindBufferBase(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBindBufferBase, 3);
+    emuBindSet(arg0, arg2);
 }
 void PT_CALL glBindBufferBaseEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBindBufferBaseEXT, 3);
+    emuBindSet(arg0, arg2);
 }
 void PT_CALL glBindBufferBaseNV(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
@@ -810,10 +1111,12 @@ void PT_CALL glBindBufferOffsetNV(uint32_t arg0, uint32_t arg1, uint32_t arg2, u
 void PT_CALL glBindBufferRange(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBindBufferRange, 5);
+    emuBindSet(arg0, arg2);
 }
 void PT_CALL glBindBufferRangeEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBindBufferRangeEXT, 5);
+    emuBindSet(arg0, arg2);
 }
 void PT_CALL glBindBufferRangeNV(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
@@ -951,6 +1254,7 @@ void PT_CALL glBindTransformFeedbackNV(uint32_t arg0, uint32_t arg1) {
 void PT_CALL glBindVertexArray(uint32_t arg0) {
     pt[1] = arg0; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBindVertexArray, 1);
+    emuVaoBind(arg0);
     vtxArry.vao = arg0;
     vtxArry.arrayBuf = vtxArry.vao;
     vtxArry.elemArryBuf = vtxArry.vao;
@@ -1161,6 +1465,7 @@ void PT_CALL glBufferAttachMemoryNV(uint32_t arg0, uint32_t arg1, uint32_t arg2,
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glBufferAttachMemoryNV;
 }
 void PT_CALL glBufferData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufData(arg0, arg1, (const void *)arg2);
     if (arg2)
         FBTMMCPY(&fbtm[(MGLFBT_SIZE - ALIGNED(arg1)) >> 2], (unsigned char *)arg2, arg1);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
@@ -1185,6 +1490,7 @@ void PT_CALL glBufferParameteriAPPLE(uint32_t arg0, uint32_t arg1, uint32_t arg2
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glBufferParameteriAPPLE, 3);
 }
 void PT_CALL glBufferStorage(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufData(arg0, arg1, (const void *)arg2);
     if (arg2)
         FBTMMCPY(&fbtm[(MGLFBT_SIZE - ALIGNED(arg1)) >> 2], (unsigned char *)arg2, arg1);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
@@ -1201,6 +1507,7 @@ void PT_CALL glBufferStorageMemEXT(uint32_t arg0, uint32_t arg1, uint32_t arg2, 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glBufferStorageMemEXT;
 }
 void PT_CALL glBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
+    emuBufSubData(arg0, arg1, arg2, (const void *)arg3);
     uint32_t offst = arg1, remain = arg2, ptr = arg3;
     while(remain) {
         uint32_t chunk = (remain > (MGLFBT_SIZE - PAGE_SIZE))? (MGLFBT_SIZE - PAGE_SIZE):remain;
@@ -1280,12 +1587,14 @@ void PT_CALL glClearAccumxOES(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint3
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glClearAccumxOES;
 }
 void PT_CALL glClearBufferData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
+    emuBufDrop(emuBindGet(arg0), 0);
     if (arg4)
         fifoAddData(0, arg4, ALIGNED(1));
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glClearBufferData, 5);
 }
 void PT_CALL glClearBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4, uint32_t arg5, uint32_t arg6) {
+    emuBufDrop(emuBindGet(arg0), arg2);
     if (arg6)
         fifoAddData(0, arg6, ALIGNED(1));
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; pt[6] = arg5; pt[7] = arg6; 
@@ -2057,6 +2366,7 @@ void PT_CALL glConvolutionParameterxvOES(uint32_t arg0, uint32_t arg1, uint32_t 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glConvolutionParameterxvOES;
 }
 void PT_CALL glCopyBufferSubData(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3, uint32_t arg4) {
+    emuBufDrop(emuBindGet(arg1), arg3);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; pt[5] = arg4; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glCopyBufferSubData, 5);
 }
@@ -2388,6 +2698,7 @@ void PT_CALL glDeleteAsyncMarkersSGIX(uint32_t arg0, uint32_t arg1) {
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glDeleteAsyncMarkersSGIX;
 }
 void PT_CALL glDeleteBuffers(uint32_t arg0, uint32_t arg1) {
+    emuMapDelete(arg0, (const uint32_t *)arg1);
     fifoAddData(0, arg1, arg0*sizeof(uint32_t));
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glDeleteBuffers, 2);
@@ -2406,6 +2717,7 @@ void PT_CALL glDeleteBuffers(uint32_t arg0, uint32_t arg1) {
     }
 }
 void PT_CALL glDeleteBuffersARB(uint32_t arg0, uint32_t arg1) {
+    emuMapDelete(arg0, (const uint32_t *)arg1);
     fifoAddData(0, arg1, arg0*sizeof(uint32_t));
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glDeleteBuffersARB, 2);
@@ -2573,6 +2885,7 @@ void PT_CALL glDeleteVertexArrays(uint32_t arg0, uint32_t arg1) {
     fifoAddData(0, arg1, arg0*sizeof(uint32_t));
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glDeleteVertexArrays, 2);
+    emuDeleteVaos(arg0, (const uint32_t *)arg1);
     for (int i = 0; i < arg0; i++)
         vtxArry.vao = (((uint32_t *)arg1)[i] == vtxArry.vao)? 0:vtxArry.vao;
     vtxArry.arrayBuf = vtxArry.vao;
@@ -3551,6 +3864,8 @@ void PT_CALL glFlush(void) {
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glFlush;
 }
 void PT_CALL glFlushMappedBufferRange(uint32_t arg0, uint32_t arg1, uint32_t arg2) {
+    if (emuFlush(arg0, arg1, arg2))
+        return;
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; 
     pt0 = (uint32_t *)pt[0]; FIFO_GLFUNC(FEnum_glFlushMappedBufferRange, 3);
 }
@@ -6967,6 +7282,7 @@ void PT_CALL glMap2xOES(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t ar
 }
 void * PT_CALL glMapBuffer(uint32_t arg0, uint32_t arg1) {
     uint32_t szBuf;
+    emuBufDrop(emuBindGet(arg0), 0);
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMapBuffer;
     szBuf = *pt0;
@@ -6974,6 +7290,7 @@ void * PT_CALL glMapBuffer(uint32_t arg0, uint32_t arg1) {
 }
 void * PT_CALL glMapBufferARB(uint32_t arg0, uint32_t arg1) {
     uint32_t szBuf;
+    emuBufDrop(emuBindGet(arg0), 0);
     pt[1] = arg0; pt[2] = arg1; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMapBufferARB;
     szBuf = *pt0;
@@ -6981,6 +7298,11 @@ void * PT_CALL glMapBufferARB(uint32_t arg0, uint32_t arg1) {
 }
 void * PT_CALL glMapBufferRange(uint32_t arg0, uint32_t arg1, uint32_t arg2, uint32_t arg3) {
     uint32_t szBuf;
+    void *emu = emuMapRange(arg0, arg1, arg2, arg3);
+    if (emu)
+        return emu;
+    if (arg3 & GL_MAP_WRITE_BIT)
+        emuBufDrop(emuBindGet(arg0), 0);
     pt[1] = arg0; pt[2] = arg1; pt[3] = arg2; pt[4] = arg3; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glMapBufferRange;
     szBuf = *pt0;
@@ -12034,6 +12356,10 @@ void PT_CALL glUnlockArraysEXT(void) {
 }
 uint32_t PT_CALL glUnmapBuffer(uint32_t arg0) {
     uint32_t ret;
+    if (emuUnmap(arg0))
+        return 1;
+    /* Host-path maps live in the shared fbtm area, which the next
+     * synchronous call may overwrite: the host must copy out now. */
     pt[1] = arg0; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glUnmapBuffer;
     ret = *pt0;
@@ -12041,6 +12367,10 @@ uint32_t PT_CALL glUnmapBuffer(uint32_t arg0) {
 }
 uint32_t PT_CALL glUnmapBufferARB(uint32_t arg0) {
     uint32_t ret;
+    if (emuUnmap(arg0))
+        return 1;
+    /* Host-path maps live in the shared fbtm area, which the next
+     * synchronous call may overwrite: the host must copy out now. */
     pt[1] = arg0; 
     pt0 = (uint32_t *)pt[0]; *pt0 = FEnum_glUnmapBufferARB;
     ret = *pt0;
@@ -17223,12 +17553,19 @@ mglCreateContext (uint32_t arg0)
     return currRC;
 }
 
+static uint32_t mcLastDC, mcLastRC;
 uint32_t PT_CALL COMPACT
 mglMakeCurrent (uint32_t arg0, uint32_t arg1)
 {
     static const char icdBuild[] __attribute__((aligned(16),used)) =
         __TIME__" "__DATE__" build ";
     uint32_t *ptVer = &mfifo[(MGLSHM_SIZE - PAGE_SIZE) >> 2];
+    /* WineD3D re-binds its already current context hundreds of times per
+     * frame; each host notification is a VM exit that changes nothing. */
+    if (!mcSkipOff && currGLRC && arg1 && (arg0 == mcLastDC) && (arg1 == mcLastRC))
+        return TRUE;
+    if (mcLastRC && (arg1 != mcLastRC))
+        emuBindReset(1);
     if (!currDC && !mglCreateContext(arg0))
         return 0;
     //DPRINTF("MakeCurrent %x %x", arg0, arg1);
@@ -17254,12 +17591,16 @@ mglMakeCurrent (uint32_t arg0, uint32_t arg1)
     }
     currGLRC = (level && ((arg1 + level) == MESAGL_MAGIC))?
         (arg1 + level):((level)? MESAGL_MAGIC:arg1);
+    mcLastDC = arg0;
+    mcLastRC = arg1;
     return TRUE;
 }
 
 uint32_t PT_CALL COMPACT
 mglDeleteContext (uint32_t arg0)
 {
+    mcLastDC = mcLastRC = 0;
+    emuBindReset(0);
     if (level && ((arg0 + level) == MESAGL_MAGIC)) { }
     else if (!currGLRC && (arg0 == MESAGL_MAGIC)) {
         for (int i = 0; i < MAX_PBUFFER; i++) {
@@ -17382,6 +17723,8 @@ int WINAPI wglSwapBuffers (HDC hdc)
     d = ((p.x & 0x7FFFU) << 16) | (p.y & 0x7FFFU)
     CURSOR_DWORD(swapRet[1], last_pos);
     swapRet[0] = swapFps;
+    /* let the first wglMakeCurrent of every frame reach the host */
+    mcLastDC = mcLastRC = 0;
     ptm[0xFF0 >> 2] = MESAGL_MAGIC;
     ret = swapRet[0];
     if (ret & 0x1FEU) {
@@ -17531,6 +17874,18 @@ LRESULT CALLBACK CallWndProc(int nCode, WPARAM wParam, LPARAM lParam)
         return CallNextHookEx(hHook, nCode, wParam, lParam);
     if (nCode == HC_ACTION) {
         PCWPSTRUCT cwp = (PCWPSTRUCT)lParam;
+        switch (cwp->message) {
+            case WM_ACTIVATE:
+            case WM_ACTIVATEAPP:
+            case WM_SIZE:
+            case WM_WINDOWPOSCHANGED:
+            case WM_DISPLAYCHANGE:
+                /* window state changed: next wglMakeCurrent goes to the host */
+                mcLastDC = mcLastRC = 0;
+                break;
+            default:
+                break;
+        }
         if ((cwp->hwnd == GLwnd) && (cwp->message == WM_ACTIVATE)) {
             uint32_t *i = &mfifo[(MGLSHM_SIZE - PAGE_SIZE) >> 2];
             //DPRINTF("WM_ACTIVATE %04x", cwp->wParam);

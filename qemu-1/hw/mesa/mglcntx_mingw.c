@@ -150,6 +150,7 @@ static int wnd_ready, GLon12;
 static struct {
     HGLRC (WINAPI *CreateContext)(HDC);
     HGLRC (WINAPI *GetCurrentContext)(VOID);
+    HDC   (WINAPI *GetCurrentDC)(VOID);
     BOOL  (WINAPI *MakeCurrent)(HDC, HGLRC);
     BOOL  (WINAPI *DeleteContext)(HGLRC);
     BOOL  (WINAPI *UseFontBitmapsA)(HDC, DWORD, DWORD, DWORD);
@@ -216,6 +217,7 @@ void SetMesaFuncPtr(void *p)
     HINSTANCE hDLL = (HINSTANCE)p;
     wglFuncs.GetProcAddress = (PROC (WINAPI *)(LPCSTR))GetProcAddress(hDLL, "wglGetProcAddress");
     wglFuncs.GetCurrentContext = (HGLRC (WINAPI *)(VOID))GetProcAddress(hDLL, "wglGetCurrentContext");
+    wglFuncs.GetCurrentDC = (HDC (WINAPI *)(VOID))GetProcAddress(hDLL, "wglGetCurrentDC");
     wglFuncs.CreateContext = (HGLRC (WINAPI *)(HDC))GetProcAddress(hDLL, "wglCreateContext");
     wglFuncs.MakeCurrent   = (BOOL (WINAPI *)(HDC, HGLRC))GetProcAddress(hDLL, "wglMakeCurrent");
     wglFuncs.DeleteContext = (BOOL (WINAPI *)(HGLRC))GetProcAddress(hDLL, "wglDeleteContext");
@@ -325,6 +327,7 @@ void MGLWndRelease(void)
 int MGLCreateContext(uint32_t gDC)
 {
     int i, ret;
+    InitMesaGLExtReset();
     i = gDC & (MAX_PBUFFER - 1);
     if (gDC == ((MESAGL_HPBDC & 0xFFFFFFF0U) | i)) {
         hPBRC[i] = wglFuncs.CreateContext(hPBDC[i]);
@@ -345,17 +348,38 @@ int MGLCreateContext(uint32_t gDC)
     return ret;
 }
 
+/* QEMU3DFX_STATS: is one of our contexts current on this thread? */
+int MGLStatCurrent(void)
+{
+    HGLRC cur = (wglFuncs.GetCurrentContext)? wglFuncs.GetCurrentContext():0;
+    if (!cur)
+        return 0;
+    for (int i = 0; i < MAX_LVLCNTX; i++)
+        if (cur == hRC[i])
+            return 1;
+    for (int i = 0; i < MAX_PBUFFER; i++)
+        if (cur == hPBRC[i])
+            return 1;
+    return 0;
+}
+
 int MGLMakeCurrent(uint32_t cntxRC, int level)
 {
     int n = (level)? ((level % MAX_LVLCNTX)? (level % MAX_LVLCNTX):1):level;
     uint32_t i = cntxRC & (MAX_PBUFFER - 1);
     if (cntxRC == (MESAGL_MAGIC - n)) {
-        wglFuncs.MakeCurrent(hDC, hRC[n]);
-        InitMesaGLExt();
+        /* WineD3D re-binds its current context many times per frame: skip
+         * the driver round trip (release + bind) when nothing changes. */
+        if ((wglFuncs.GetCurrentContext() != hRC[n]) || (wglFuncs.GetCurrentDC() != hDC)) {
+            mglStatMcDriver++;
+            wglFuncs.MakeCurrent(hDC, hRC[n]);
+        }
+        InitMesaGLExt(hRC[n]);
         wrContextSRGB(ContextUseSRGB());
         if (ContextVsyncOff()) {
             const int val = 0;
-            if (wglFuncs.SwapIntervalEXT)
+            if (wglFuncs.SwapIntervalEXT &&
+                (!wglFuncs.GetSwapIntervalEXT || (wglFuncs.GetSwapIntervalEXT() != val)))
                 wglFuncs.SwapIntervalEXT(val);
         }
         if (!n)

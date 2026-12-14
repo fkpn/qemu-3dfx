@@ -438,6 +438,7 @@ void MGLWndRelease(void)
 int MGLCreateContext(uint32_t gDC)
 {
     int i, ret;
+    InitMesaGLExtReset();
     i = gDC & (MAX_PBUFFER - 1);
     if (gDC == ((MESAGL_HPBDC & 0xFFFFFFF0U) | i)) {
         ret = 0;
@@ -456,13 +457,17 @@ int MGLCreateContext(uint32_t gDC)
     return ret;
 }
 
+int MGLStatCurrent(void) { return 1; }
+
 int MGLMakeCurrent(uint32_t cntxRC, int level)
 {
     int n = (level)? ((level % MAX_LVLCNTX)? (level % MAX_LVLCNTX):1):level;
     uint32_t i = cntxRC & (MAX_PBUFFER - 1);
     if (cntxRC == (MESAGL_MAGIC - n)) {
-        SDL_GL_MakeCurrent(window, ctx[n]);
-        InitMesaGLExt();
+        /* Skip the driver round trip when the context is already current */
+        if ((SDL_GL_GetCurrentContext() != ctx[n]) || (SDL_GL_GetCurrentWindow() != window))
+            SDL_GL_MakeCurrent(window, ctx[n]);
+        InitMesaGLExt(ctx[n]);
         wrContextSRGB(ContextUseSRGB());
         if (ContextVsyncOff()) {
             const int val = 0;

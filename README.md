@@ -65,7 +65,18 @@ Simple guide to apply the patch:<br>
  - Copy `GLIDE.DLL`, `GLIDE2X.DLL` and `GLIDE3X.DLL` to `%SystemRoot%\system32`  
  - Run `INSTDRV.EXE`, require Administrator Priviledge  
  - Copy `OPENGL32.DLL` to `Game Installation` folders
- 
+
+## Tuning and Troubleshooting
+Host options go in `mesagl.cfg` next to the QEMU executable, one `Name,value` per line:
+ - `DriverSync,N` makes the host wait for its GL driver after chosen calls. NVIDIA's *Threaded optimization* otherwise renders corrupted geometry with WineD3D. With no line, QEMU picks `1` on NVIDIA hosts and `0` elsewhere. Bits: `1` after buffer uploads, `2` after draws, `4` after each command batch, `8` at swap, `16` after texture uploads, `32` after every call. `DriverSync,0` turns it off.
+ - `CheckError,1` reports host GL errors (slow).
+
+Set `QEMU3DFX_STATS=1` in the environment to print guest trap and frame statistics every 5 seconds.
+
+Guest options go in `WRAPGL32.EXT` next to `OPENGL32.DLL`. If a game misbehaves, these turn off the newer fast paths:
+ - `BufOMapEmuOff,1` maps buffers through the host instead of emulating write-only maps in the guest.
+ - `MakeCurrentSkipOff,1` forwards every `wglMakeCurrent`, even when the context is already current.
+
 ## Donation
 If this project helps you relive the nostalgic memory of Good Old Windows Games, you can now donate in the course of supporting **Games Preservation** with QEMU. Your donation also motivates and encourages further research in making QEMU the ultimate platform for Retro Windows Games.
 

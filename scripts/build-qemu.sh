@@ -133,8 +133,13 @@ rm -rf "$BUILD"; mkdir -p "$BUILD"
 # --- 4. build + install ----------------------------------------------------
 msg "Building with $JOBS jobs"
 make -C "$BUILD" -j"$JOBS"
+# Keep the user's runtime configs (mesagl.cfg and others) across rebuilds.
+CFG_KEEP=$(mktemp -d)
+cp -p "$DIST"/*.cfg "$CFG_KEEP"/ 2>/dev/null || true
 rm -rf "$DIST"
 make -C "$BUILD" install
+cp -p "$CFG_KEEP"/*.cfg "$DIST"/ 2>/dev/null || true
+rm -rf "$CFG_KEEP"
 
 # --- 5. host OpenGLide (Glide -> OpenGL on the host; Windows) ---------------
 if [ "$HOST" = windows ] && [ "${SKIP_OPENGLIDE:-0}" != 1 ]; then

@@ -41,6 +41,9 @@ void wrFlushBufObj(uint32_t, mapbufo_t *);
 void wrContextSRGB(int);
 void fgFontGenList(int, int, uint32_t);
 const char *getGLFuncStr(int);
+const char *getGLFuncSym(int);
+extern uint32_t mglStatMcDriver;
+int MGLStatCurrent(void);
 void doMesaFunc(int, uint32_t *, uintptr_t *, uintptr_t *);
 void GLBufOAccelCfg(int);
 void GLRenderScaler(int);
@@ -65,12 +68,15 @@ int SwapFpsLimit(int);
 int GetFpsLimit(void);
 int GLShaderDump(void);
 int GLCheckError(void);
+int GLDriverSync(void);
+void MGLDriverSync(void);
 int GLFifoTrace(void);
 int GLFuncTrace(void);
 void FiniMesaGL(void);
 void ImplMesaGLReset(void);
 int InitMesaGL(void);
-void InitMesaGLExt(void);
+void InitMesaGLExt(const void *);
+void InitMesaGLExtReset(void);
 
 #include "mesagl_pfn.h"
 void MesaContextAttest(const char *, int *);

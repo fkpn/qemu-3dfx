@@ -369,8 +369,98 @@ static void dispTimerSched(QEMUTimer *ts, int64_t *crashRC)
         *crashRC = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
 }
 
+/*
+ * QEMU3DFX_STATS=1: every 5 seconds, print how often the guest trapped into
+ * the host (each MMIO access is one VM exit), per swapped frame, and which
+ * GL functions forced a synchronous call. Diagnostics only.
+ */
+static struct {
+    int on;
+    int64_t t0;
+    uint32_t wr, rd, swaps, sync[FEnum_zzMGLFuncEnum_max], woff[0x400];
+    uint32_t lost, mcdrv, rcval[4], rccnt[4];
+} ptstat = { .on = -1 };
+
+static void ptstat_account(int write, hwaddr addr, uint64_t val, MesaPTState *s)
+{
+    if (ptstat.on < 0) {
+        const char *e = getenv("QEMU3DFX_STATS");
+        ptstat.on = (e && *e && *e != '0');
+        ptstat.t0 = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    }
+    if (!ptstat.on)
+        return;
+    if (write) {
+        ptstat.wr++;
+        ptstat.woff[(addr >> 2) & 0x3FF]++;
+        if ((addr == 0xFC0) && (val < FEnum_zzMGLFuncEnum_max))
+            ptstat.sync[val]++;
+        if (addr == 0xFF0)
+            ptstat.swaps++;
+        if (s && s->mglContext && s->mglCntxCurrent &&
+            ((addr == 0xFC0) || (addr == 0xFF0) || (addr == 0xFF8)) && !MGLStatCurrent())
+            ptstat.lost++;
+        if (s && (addr == 0xFF8)) {
+            uint32_t rc = *(uint32_t *)(s->fifo_ptr + (MGLSHM_SIZE - PAGE_SIZE));
+            for (int i = 0; i < 4; i++) {
+                if (!ptstat.rccnt[i] || (ptstat.rcval[i] == rc)) {
+                    ptstat.rcval[i] = rc;
+                    ptstat.rccnt[i]++;
+                    break;
+                }
+            }
+        }
+    }
+    else
+        ptstat.rd++;
+
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    if ((now - ptstat.t0) >= 5000) {
+        double secs = (now - ptstat.t0) / 1000.0;
+        uint32_t frames = ptstat.swaps? ptstat.swaps:1, total = 0;
+        for (int i = 0; i < FEnum_zzMGLFuncEnum_max; i++)
+            total += ptstat.sync[i];
+        fprintf(stderr, "ptstat: %.1f fps, exits/frame %u (writes %u reads %u), sync calls/frame %u\n",
+                ptstat.swaps / secs, (ptstat.wr + ptstat.rd) / frames,
+                ptstat.wr / frames, ptstat.rd / frames, total / frames);
+        for (int n = 0; n < 12; n++) {
+            int top = -1;
+            for (int i = 0; i < FEnum_zzMGLFuncEnum_max; i++)
+                if (ptstat.sync[i] && ((top < 0) || (ptstat.sync[i] > ptstat.sync[top])))
+                    top = i;
+            if (top < 0)
+                break;
+            fprintf(stderr, "ptstat:   %8u/frame  %s\n", ptstat.sync[top] / frames, getGLFuncSym(top));
+            ptstat.sync[top] = 0;
+        }
+        for (int n = 0; n < 4; n++) {
+            int top = -1;
+            for (int i = 0; i < 0x400; i++)
+                if (ptstat.woff[i] && ((top < 0) || (ptstat.woff[i] > ptstat.woff[top])))
+                    top = i;
+            if (top < 0)
+                break;
+            fprintf(stderr, "ptstat:   %8u/frame  write offset 0x%03X\n", ptstat.woff[top] / frames, top << 2);
+            ptstat.woff[top] = 0;
+        }
+        fprintf(stderr, "ptstat:   %8u/frame  host context not current at guest call\n", ptstat.lost / frames);
+        fprintf(stderr, "ptstat:   %8u/frame  host driver MakeCurrent\n", (mglStatMcDriver - ptstat.mcdrv) / frames);
+        for (int i = 0; (i < 4) && ptstat.rccnt[i]; i++)
+            fprintf(stderr, "ptstat:   %8u/frame  guest MakeCurrent rc %08x\n", ptstat.rccnt[i] / frames, ptstat.rcval[i]);
+        ptstat.mcdrv = mglStatMcDriver;
+        ptstat.lost = 0;
+        memset(ptstat.rcval, 0, sizeof(ptstat.rcval));
+        memset(ptstat.rccnt, 0, sizeof(ptstat.rccnt));
+        memset(ptstat.woff, 0, sizeof(ptstat.woff));
+        memset(ptstat.sync, 0, sizeof(ptstat.sync));
+        ptstat.wr = ptstat.rd = ptstat.swaps = 0;
+        ptstat.t0 = now;
+    }
+}
+
 static uint64_t mesapt_read(void *opaque, hwaddr addr, unsigned size)
 {
+    ptstat_account(0, addr, 0, 0);
     MesaPTState *s = opaque;
     uint32_t val = 0;
 
@@ -1359,6 +1449,16 @@ static void processArgs(MesaPTState *s)
         case FEnum_glNamedBufferSubDataEXT:
             s->parg[1] = s->arg[1];
             s->parg[2] = s->arg[2];
+            if (((s->FEnum == FEnum_glBufferSubData) || (s->FEnum == FEnum_glBufferSubDataARB))
+                && (s->arg[3] == 0)) {
+                /* Queued upload from the guest wrapper's emulated buffer
+                 * mapping: a NULL data pointer (invalid in GL) marks that
+                 * the data follows in the FIFO data area, not in fbtm. */
+                /* fifoAddData pads every block to 8 bytes: advance likewise */
+                s->datacb = ALIGNED(s->arg[2]);
+                s->parg[3] = VAL(s->hshm);
+                break;
+            }
             SZFBT_VALID(s->arg[2], s->arg[3]);
             s->parg[3] = VAL(s->fbtm_ptr + MGLFBT_SIZE - ALIGNED(s->arg[2]));
             break;
@@ -2191,6 +2291,8 @@ static void processFifo(MesaPTState *s)
         const char *fstr = getGLFuncStr(s->FEnum);
         DPRINTF_COND(fstr, "FIFO depth %s fifoptr %06x dataptr %06x", fstr, fifostat.fifo, fifostat.data);
     }
+    if ((i != FIRST_FIFO) && (GLDriverSync() & 4))
+        MGLDriverSync();
     s->datacb = 0;
     s->arg = &fifoptr[2];
     s->hshm = &dataptr[j];
@@ -2214,6 +2316,7 @@ static void mesapt_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     COMMIT_SIGN;
     MesaPTState *s = opaque;
+    ptstat_account(1, addr, val, s);
 
     if (addr == 0xFBC) {
         switch (val) {
@@ -2354,6 +2457,8 @@ static void mesapt_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
                     uint32_t *swapRet = (uint32_t *)(s->fifo_ptr + (MGLSHM_SIZE - ALIGNED(1)));
                     DPRINTF_COND((SwapFpsLimit(swapRet[0]) && swapRet[0] != 0xFEU),
                             "Guest GL Swap limit [ %d FPS ]", GetFpsLimit());
+                    if (GLDriverSync() & 8)
+                        MGLDriverSync();
                     swapRet[0] = MGLSwapBuffers()? ((GetFpsLimit() << 1) | 1):0;
                     MGLMouseWarp(swapRet[1]);
                     dispTimerSched(s->dispTimer, &s->crashRC);

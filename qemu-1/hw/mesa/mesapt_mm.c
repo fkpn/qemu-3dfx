@@ -1933,6 +1933,34 @@ static void processArgs(MesaPTState *s)
     }
 }
 
+/*
+ * Guests that present without SwapBuffers. WineD3D 5.x in some DirectDraw
+ * modes (Half-Life in D3D) copies each finished frame into the window's
+ * back buffer and only calls glFlush: its draw buffer for the window ends
+ * up GL_BACK where a real driver would show front buffer contents. When
+ * the guest has not swapped for a while, a frame copied into the back
+ * buffer followed by glFlush/glFinish is presented by the host.
+ */
+static struct {
+    int64_t lastSwapMs;
+    int pending, noted;
+} swapless;
+
+static void swaplessFlush(MesaPTState *s)
+{
+    int64_t now = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+    if (!swapless.pending || ((now - swapless.lastSwapMs) < 500))
+        return;
+    swapless.pending = 0;
+    if (!swapless.noted) {
+        swapless.noted = 1;
+        DPRINTF("Guest presents without SwapBuffers, host swaps at glFlush");
+    }
+    if (GLPresentTrace())
+        fprintf(stderr, "ptrace: ---- host swap at glFlush ----\n");
+    MGLSwapBuffers();
+}
+
 static void processFRet(MesaPTState *s)
 {
     uint8_t *outshm = s->fifo_ptr + (MGLSHM_SIZE - (3*PAGE_SIZE));
@@ -2025,6 +2053,12 @@ static void processFRet(MesaPTState *s)
         case FEnum_glFlush:
             MGLActivateHandler(1, 0);
             dispTimerSched(s->dispTimer, &s->crashRC);
+            swaplessFlush(s);
+            break;
+        case FEnum_glBlitFramebuffer:
+        case FEnum_glBlitFramebufferEXT:
+            if (!swapless.pending && s->mglCntxCurrent && MGLDrawToBackBuffer())
+                swapless.pending = 1;
             break;
         case FEnum_glMapBuffer:
         case FEnum_glMapBufferARB:
@@ -2477,6 +2511,9 @@ static void mesapt_write_impl(void *opaque, hwaddr addr, uint64_t val, unsigned 
                             "Guest GL Swap limit [ %d FPS ]", GetFpsLimit());
                     if (GLDriverSync() & 8)
                         MGLDriverSync();
+                    MGLPresentTraceSwap();
+                    swapless.lastSwapMs = qemu_clock_get_ms(QEMU_CLOCK_REALTIME);
+                    swapless.pending = 0;
                     swapRet[0] = MGLSwapBuffers()? ((GetFpsLimit() << 1) | 1):0;
                     MGLMouseWarp(swapRet[1]);
                     dispTimerSched(s->dispTimer, &s->crashRC);

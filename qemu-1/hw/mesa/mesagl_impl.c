@@ -229,6 +229,8 @@ static int drvSyncInPrim;
 static uint32_t drvSyncErr;
 static void DriverSyncAfter(int FEnum);
 static void DriverSyncAuto(void);
+static int cfg_presentTrace;
+static void PresentTrace(int FEnum, uint32_t *arg, uintptr_t *parg);
 
 void doMesaFunc(int FEnum, uint32_t *arg, uintptr_t *parg, uintptr_t *ret)
 {
@@ -1599,6 +1601,8 @@ void doMesaFunc(int FEnum, uint32_t *arg, uintptr_t *parg, uintptr_t *ret)
 
     if (cfg_drvSync)
         DriverSyncAfter(FEnum);
+    if (cfg_presentTrace)
+        PresentTrace(FEnum, arg, parg);
 
     if (GLCheckError()) {
         MESA_PFN(PFNGLGETERRORPROC, glGetError);
@@ -1668,6 +1672,7 @@ static void conf_MGLOptions(void)
     cfg_fpsLimit = 0;
     cfg_shaderDump = 0;
     cfg_errCheck = 0;
+    cfg_presentTrace = 0;
     cfg_drvSync = -1; /* auto: resolved per GL vendor on first call */
     cfg_traceFifo = 0;
     cfg_traceFunc = 0;
@@ -1700,6 +1705,8 @@ static void conf_MGLOptions(void)
             cfg_shaderDump = ((i == 1) && v)? 1:cfg_shaderDump;
             i = sscanf(line, "CheckError,%d", &v);
             cfg_errCheck = ((i == 1) && v)? 1:cfg_errCheck;
+            i = sscanf(line, "PresentTrace,%d", &v);
+            cfg_presentTrace = (i == 1)? v:cfg_presentTrace;
             i = sscanf(line, "DriverSync,%d", &v);
             cfg_drvSync = (i == 1)? v:cfg_drvSync;
             i = sscanf(line, "FifoTrace,%d", &v);
@@ -1784,6 +1791,72 @@ void MGLDriverSync(void)
     e = PFN_CALL(glGetError());
     if (e && !drvSyncErr)
         drvSyncErr = e;
+}
+
+/*
+ * PresentTrace,1: log how the guest presents frames: framebuffer binds,
+ * draw/read buffer selection, blits, clears and flushes, with the number
+ * of draw calls since the previous logged call. Diagnostics only.
+ */
+/* default framebuffer bound for drawing, with the back buffer selected */
+int MGLDrawToBackBuffer(void)
+{
+    MESA_PFN(PFNGLGETINTEGERVPROC, glGetIntegerv);
+    int fb = -1, buf = 0;
+    PFN_CALL(glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &fb));
+    if (fb)
+        return 0;
+    PFN_CALL(glGetIntegerv(0x0C01 /* GL_DRAW_BUFFER */, &buf));
+    return ((buf == 0x0405 /* GL_BACK */) || (buf == 0x0402 /* GL_BACK_LEFT */));
+}
+int GLPresentTrace(void) { return cfg_presentTrace; }
+
+void MGLPresentTraceSwap(void)
+{
+    if (cfg_presentTrace)
+        fprintf(stderr, "ptrace: ---- SwapBuffers ----\n");
+}
+static void PresentTrace(int FEnum, uint32_t *arg, uintptr_t *parg)
+{
+    MESA_PFN(PFNGLGETINTEGERVPROC, glGetIntegerv);
+    static uint32_t draws;
+    const char *sym = tblMesaGL[FEnum].sym;
+    int dfb = -1, rfb = -1, dbuf = -1;
+
+    if (!strncmp(sym, "_glDrawArrays", 13) || !strncmp(sym, "_glDrawElements", 15) ||
+        !strncmp(sym, "_glDrawRange", 12) || !strncmp(sym, "_glMultiDraw", 12)) {
+        draws++;
+        return;
+    }
+    switch (FEnum) {
+    case FEnum_glBindFramebuffer:
+    case FEnum_glBindFramebufferEXT:
+    case FEnum_glDrawBuffer:
+    case FEnum_glReadBuffer:
+    case FEnum_glBlitFramebuffer:
+    case FEnum_glBlitFramebufferEXT:
+    case FEnum_glClear:
+    case FEnum_glFramebufferTexture2D:
+    case FEnum_glFramebufferTexture2DEXT:
+    case FEnum_glFramebufferRenderbuffer:
+    case FEnum_glFramebufferRenderbufferEXT:
+    case FEnum_glFlush:
+    case FEnum_glFinish:
+        break;
+    case FEnum_glDrawBuffers:
+        fprintf(stderr, "ptrace: %5u draws | %s n %u [0] %04x\n", draws, sym, arg[0],
+            (parg[1] && arg[0])? *(uint32_t *)parg[1]:0);
+        draws = 0;
+        return;
+    default:
+        return;
+    }
+    PFN_CALL(glGetIntegerv(0x8CA6 /* GL_DRAW_FRAMEBUFFER_BINDING */, &dfb));
+    PFN_CALL(glGetIntegerv(0x8CAA /* GL_READ_FRAMEBUFFER_BINDING */, &rfb));
+    PFN_CALL(glGetIntegerv(0x0C01 /* GL_DRAW_BUFFER */, &dbuf));
+    fprintf(stderr, "ptrace: %5u draws | %-34s %08x %08x %08x %08x | now dfb %d rfb %d drawbuf %04x\n",
+        draws, sym, arg[0], arg[1], arg[2], arg[3], dfb, rfb, dbuf);
+    draws = 0;
 }
 
 static void DriverSyncAfter(int FEnum)

@@ -561,6 +561,8 @@ void MGLFuncHandler(const char *name)
         return;
     }
     FUNCP_HANDLER("wglSwapIntervalEXT") {
+        if (ContextVsyncOff()) /* the guest may not turn vsync back on */
+            argsp[0] = 0;
         if (wglFuncs.SwapIntervalEXT) {
             uint32_t ret, err;
             int curr = wglFuncs.GetSwapIntervalEXT();

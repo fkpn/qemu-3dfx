@@ -942,8 +942,16 @@ static void glidept_write(void *opaque, hwaddr addr, uint64_t val, unsigned size
 	case 0xfbc:
             if ((val == 0xa0243) || (val == 0xa0211) || (val == 0xa0301)) {
                 s->initDLL = 0;
-                if (memcmp(s->glfb_ptr + SHLFB_SIZE - ALIGNBO(1), rev_, ALIGNED(1)))
+                if (memcmp(s->glfb_ptr + SHLFB_SIZE - ALIGNBO(1), rev_, ALIGNED(1))) {
+                    char g[ALIGNED(1) + 1];
+                    const char *p = (const char *)(s->glfb_ptr + SHLFB_SIZE - ALIGNBO(1));
+                    for (int i = 0; i < ALIGNED(1); i++)
+                        g[i] = (p[i] > ' ' && p[i] < 0x7f)? p[i]:'?';
+                    g[ALIGNED(1)] = 0;
+                    fprintf(stderr, "glidept: guest Glide DLL is from build %.7s, this QEMU is %.7s, "
+                        "Glide disabled; copy glide*.dll from the matching wrappers ISO to the guest\n", g, rev_);
                     break;
+                }
             }
 	    if (val == 0xa0243) {
 		strncpy(s->version, "Glide2x", sizeof(char [80])-1);

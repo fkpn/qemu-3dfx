@@ -2374,8 +2374,16 @@ static void mesapt_write_impl(void *opaque, hwaddr addr, uint64_t val, unsigned 
         switch (val) {
             case 0xA0320:
                 s->MesaVer = 0;
-                if ((memcmp(s->fbtm_ptr + MGLFBT_SIZE - ALIGNBO(1), rev_, ALIGNED(1)) == 0) &&
-                    (InitMesaGL() == 0)) {
+                if (memcmp(s->fbtm_ptr + MGLFBT_SIZE - ALIGNBO(1), rev_, ALIGNED(1))) {
+                    char g[ALIGNED(1) + 1];
+                    const char *p = (const char *)(s->fbtm_ptr + MGLFBT_SIZE - ALIGNBO(1));
+                    for (int i = 0; i < ALIGNED(1); i++)
+                        g[i] = (p[i] > ' ' && p[i] < 0x7f)? p[i]:'?';
+                    g[ALIGNED(1)] = 0;
+                    fprintf(stderr, "mesapt: guest OPENGL32.DLL is from build %.7s, this QEMU is %.7s, "
+                        "OpenGL disabled; copy it from the matching wrappers ISO to the guest\n", g, rev_);
+                }
+                else if (InitMesaGL() == 0) {
                     s->MesaVer = (uint32_t)((val >> 12) & 0xFFU) | ((val & 0xFFFU) << 8);
                     s->mglCntxAtt = 0;
                     MGLTmpContext();

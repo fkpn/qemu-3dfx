@@ -652,6 +652,8 @@ void MGLFuncHandler(const char *name)
         return;
     }
     FUNCP_HANDLER("wglSwapIntervalEXT") {
+        if (ContextVsyncOff()) /* the guest may not turn vsync back on */
+            argsp[0] = 0;
         if (!xglFuncs.SwapIntervalEXT && xglFuncs.has_mesa_exts) {
             uint32_t ret = 0;
             int (*GetSwapIntervalMESA)(void) =

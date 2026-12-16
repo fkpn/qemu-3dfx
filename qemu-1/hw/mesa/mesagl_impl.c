@@ -93,18 +93,63 @@ int wrMapOrderPoints(uint32_t target)
     return (v[0]*v[1]);
 }
 
+static int cfg_readTrace;
 int wrSizeTexture(const int target, const int level, const int compressed)
 {
     MESA_PFN(PFNGLGETTEXLEVELPARAMETERIVPROC,glGetTexLevelParameteriv);
-    int ret;
-    if (compressed)
+    int ret = 0; /* a failed query (no context, not compressed) must not size a copy */
+    if (compressed) {
+        int w = 0, h = 0, d = 0, ifmt = 0, bsz;
         PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_COMPRESSED_IMAGE_SIZE, &ret));
+        PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &w));
+        PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &h));
+        PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_DEPTH, &d));
+        PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_INTERNAL_FORMAT, &ifmt));
+        switch (ifmt) {
+            case 0x83F0: case 0x83F1: case 0x8C4C: case 0x8C4D: /* S3TC DXT1 */
+            case 0x8DBB: case 0x8DBC: case 0x8C70: case 0x8C71: /* RGTC1, LATC1 */
+                bsz = 8;
+                break;
+            case 0x83F2: case 0x83F3: case 0x8C4E: case 0x8C4F: /* S3TC DXT3, DXT5 */
+            case 0x8DBD: case 0x8DBE: case 0x8C72: case 0x8C73: /* RGTC2, LATC2 */
+            case 0x8E8C: case 0x8E8D: case 0x8E8E: case 0x8E8F: /* BPTC */
+                bsz = 16;
+                break;
+            default:
+                bsz = 0;
+                break;
+        }
+        /* Some drivers report the size of the whole cube map for one face
+           (6 times too much); the copy would then overrun the guest's buffer.
+           For the 4x4 block formats the size of one image is known exactly. */
+        if (bsz && w > 0 && h > 0) {
+            int sz = ((w + 3) >> 2) * ((h + 3) >> 2) * ((d > 0)? d:1) * bsz;
+            if (ret > sz) {
+                static int once;
+                if (!once++) DPRINTF("compressed image size %d of target %04x is more than %d, using %d", ret, target, sz, sz);
+                ret = sz;
+            }
+        }
+    }
     else {
-        int w, h, d;
+        int w = 0, h = 0, d = 0;
         PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &w));
         PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &h));
         PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_DEPTH, &d));
         ret = (w * h * d);
+    }
+    if (cfg_readTrace) {
+        int w = 0, h = 0, d = 0, ifmt = 0;
+        PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &w));
+        PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &h));
+        PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_DEPTH, &d));
+        PFN_CALL(glGetTexLevelParameteriv(target, level, GL_TEXTURE_INTERNAL_FORMAT, &ifmt));
+        fprintf(stderr, "rtrace: %s target %04x level %d %dx%dx%d ifmt %04x size %d\n",
+            (compressed)? "GetCompressedTexImage":"GetTexImage", target, level, w, h, d, ifmt, ret);
+    }
+    if (!ret) {
+        static int once;
+        if (!once++) DPRINTF("texture read-back of target %04x level %d has no size, nothing copied", target, level);
     }
     return ret;
 }
@@ -1673,6 +1718,7 @@ static void conf_MGLOptions(void)
     cfg_shaderDump = 0;
     cfg_errCheck = 0;
     cfg_presentTrace = 0;
+    cfg_readTrace = 0;
     cfg_drvSync = -1; /* auto: resolved per GL vendor on first call */
     cfg_traceFifo = 0;
     cfg_traceFunc = 0;
@@ -1705,6 +1751,8 @@ static void conf_MGLOptions(void)
             cfg_shaderDump = ((i == 1) && v)? 1:cfg_shaderDump;
             i = sscanf(line, "CheckError,%d", &v);
             cfg_errCheck = ((i == 1) && v)? 1:cfg_errCheck;
+            i = sscanf(line, "ReadbackTrace,%d", &v);
+            cfg_readTrace = ((i == 1) && v)? 1:cfg_readTrace;
             i = sscanf(line, "PresentTrace,%d", &v);
             cfg_presentTrace = (i == 1)? v:cfg_presentTrace;
             i = sscanf(line, "DriverSync,%d", &v);

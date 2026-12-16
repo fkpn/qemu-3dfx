@@ -663,6 +663,8 @@ void MGLFuncHandler(const char *name)
         return;
     }
     FUNCP_HANDLER("wglSwapIntervalEXT") {
+        if (ContextVsyncOff()) /* the guest may not turn vsync back on */
+            argsp[0] = 0;
         int val = SDL_GL_SetSwapInterval(argsp[0]);
         if (val == -1)
             argsp[0] = 1;

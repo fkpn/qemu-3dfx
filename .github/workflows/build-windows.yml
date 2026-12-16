@@ -33,7 +33,7 @@ jobs:
           msystem: UCRT64
           update: true
           install: >-
-            git make patch diffutils
+            git make patch diffutils perl
           pacboy: >-
             toolchain:p meson:p ninja:p python:p python-distlib:p pkgconf:p
             autotools:p
@@ -69,6 +69,8 @@ jobs:
 
       - name: Install i686 MinGW cross toolchain
         run: |
+          # not needed here, and an outage there fails the whole update
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod*
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             gcc-mingw-w64-i686 binutils-mingw-w64-i686 mingw-w64-tools \
@@ -104,7 +106,7 @@ jobs:
           msystem: MINGW32
           update: false
           install: >-
-            make flex bison wget curl git diffutils python
+            make flex bison wget curl git diffutils python perl
 
       - name: Build
         run: DIST_DIR="$PWD/dist/wined3d" SOURCE_DIR="$PWD/dist/source-wined3d" bash scripts/build-wined3d.sh --pin-toolchain '${{ matrix.wine }}'

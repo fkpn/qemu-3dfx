@@ -37,7 +37,7 @@ names the last commit, not your local edits.
 
    ```sh
    pacman -Syu   # twice if it asks to restart
-   pacman -S --needed git make patch diffutils $(printf 'mingw-w64-ucrt-x86_64-%s ' \
+   pacman -S --needed git make patch diffutils perl $(printf 'mingw-w64-ucrt-x86_64-%s ' \
      toolchain meson ninja python python-distlib pkgconf autotools \
      glib2 pixman SDL2 SDL2_image libslirp zstd zlib libpng libjpeg-turbo \
      capstone dtc libepoxy libusb usbredir lzo2 snappy libssh gnutls curl)

@@ -26,9 +26,10 @@ origin() { git -C "$1" remote get-url origin 2>/dev/null || echo "(local)"; }
 
 # This repo: overlays, patches, wrappers and all build scripts
 archive "$REPO" "qemu-3dfx-$REV"
-if [ -n "$(git -C "$REPO" status --porcelain --untracked-files=no)" ]; then
-    git -C "$REPO" diff --binary HEAD > "$OUT/qemu-3dfx-$REV-uncommitted.diff"
-fi
+# Local edits, if any (a checkout with CRLF line endings does not count)
+D=$OUT/qemu-3dfx-$REV-uncommitted.diff
+git -C "$REPO" diff --binary --ignore-cr-at-eol HEAD > "$D"
+[ -s "$D" ] || rm -f "$D"
 
 case $KIND in
 qemu)

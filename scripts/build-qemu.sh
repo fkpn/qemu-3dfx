@@ -29,6 +29,7 @@
 #   JOBS             parallel jobs (default: number of CPUs)
 #   SKIP_OPENGLIDE=1 do not build the host OpenGLide DLLs (Windows)
 #   XTRA_GIT         qemu-xtra git URL (source of OpenGLide)
+#   SOURCE_DIR       also collect the matching source code here (for publishing)
 #
 set -euo pipefail
 
@@ -168,7 +169,27 @@ if [ "$HOST" = windows ]; then
     for f in "$DIST"/*.exe "$DIST"/*.dll; do ldd "$f"; done 2>/dev/null \
         | awk '{print $3}' | grep -i "^$MINGW_PREFIX/bin/" | sort -u \
         | while read -r dll; do cp -u "$dll" "$DIST/"; done
+
+    # Where each of those DLLs comes from, with its license and source package
+    {
+        echo "Unmodified MSYS2 packages whose DLLs are in this folder."
+        for f in "$DIST"/*.dll; do
+            b=$MINGW_PREFIX/bin/${f##*/}
+            if [ -f "$b" ]; then pacman -Qqo "$b" 2>/dev/null || true; fi
+        done | sort -u | while read -r pkg; do
+            v=$(pacman -Q "$pkg" | awk '{print $2}')
+            base=$(awk '/^%BASE%$/{getline; print; exit}' "/var/lib/pacman/local/$pkg-$v/desc")
+            dlls=$(pacman -Qql "$pkg" | sed -n 's|.*/bin/\([^/]*\.dll\)$|\1|p' |
+                while read -r d; do if [ -f "$DIST/$d" ]; then printf '%s ' "$d"; fi; done)
+            echo
+            echo "$pkg $v"
+            echo "  DLLs:    $dlls"
+            echo "  License: $(LC_ALL=C pacman -Qi "$pkg" | sed -n 's/^Licenses *: //p')"
+            echo "  Source:  https://repo.msys2.org/mingw/sources/${base:-$pkg}-$v.src.tar.zst"
+        done
+    } > "$DIST/runtime-dlls.txt"
 fi
+cp "$SRC/COPYING" "$SRC/COPYING.LIB" "$DIST/"
 
 cat > "$DIST/version.txt" <<EOF
 QEMU $QEMU_VERSION with qemu-3dfx
@@ -176,7 +197,16 @@ Commit:   $REV ($(git -C "$REPO" remote get-url origin 2>/dev/null || echo local
 Patch:    $(basename "$QEMU_PATCH")
 Host:     $HOST-$ARCH
 Built:    $(date -u '+%Y-%m-%d %H:%M UTC')
+Source:   $(git -C "$REPO" remote get-url origin 2>/dev/null || echo local) at the commit above, and
+          https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz
+          CI builds: the source-qemu download of the same run has all of it.
+License:  GPL-2.0 (COPYING). Bundled libraries: runtime-dlls.txt
 EOF
+
+if [ -n "${SOURCE_DIR:-}" ]; then
+    msg "Collecting source code"
+    bash "$REPO/scripts/source-bundle.sh" qemu "$QEMU_VERSION" "$WORK" "$SOURCE_DIR"
+fi
 
 msg "Done: $DIST"
 "$DIST"/qemu-system-x86_64* --version || true

@@ -69,16 +69,29 @@ Simple guide to apply the patch:<br>
 ## Tuning and Troubleshooting
 Host options go in `mesagl.cfg` next to the QEMU executable, one `Name,value` per line:
  - `DriverSync,N` makes the host wait for its GL driver after chosen calls. NVIDIA's *Threaded optimization* otherwise renders corrupted geometry with WineD3D. With no line, QEMU picks `1` on NVIDIA hosts and `0` elsewhere. Bits: `1` after buffer uploads, `2` after draws, `4` after each command batch, `8` at swap, `16` after texture uploads, `32` after every call. `DriverSync,0` turns it off.
+ - `ContextVsyncOff,1` turns vsync off, even when the guest asks for it (WineD3D 6 and later does).
  - `CheckError,1` reports host GL errors (slow).
+ - `ReadbackTrace,1` logs texture read-backs: target, level, size and format.
  - `PresentTrace,1` logs how the guest presents frames: framebuffer binds, draw buffers, blits, flushes and swaps.
 
 If a guest copies its frames into the window's back buffer and only calls `glFlush`, as WineD3D 5.x does in Half-Life's D3D mode, and has not swapped for half a second, the host swaps for it.
 
 Set `QEMU3DFX_STATS=1` in the environment to print guest trap and frame statistics every 5 seconds.
 
-Guest options go in `WRAPGL32.EXT` next to `OPENGL32.DLL`. If a game misbehaves, these turn off the newer fast paths:
- - `BufOMapEmuOff,1` sends all buffer maps, uploads and read-backs to the host, instead of handling them with guest copies of the buffers.
+Guest options go in `WRAPGL32.EXT` next to `OPENGL32.DLL`.
+
+`ExtensionsYear,2000` hides OpenGL extensions newer than that year. Use it for old games that crash at startup because the list of extensions is too long for them, such as Quake II.
+
+If a game misbehaves, these turn off the newer fast paths:
+ - `BufOMapEmuOff,1` sends all buffer maps, uploads, read-backs and buffer name requests to the host, instead of handling them with guest copies of the buffers and a guest pool of names.
  - `MakeCurrentSkipOff,1` forwards every `wglMakeCurrent`, even when the context is already current.
+
+## Source code and licenses
+QEMU and the code in this repository are under the GPL 2.0 (`LICENSE`). The WineD3D DLLs are modified Wine, under the LGPL 2.1 or later. Every CI run uploads the source code next to the binaries:
+ - `source-qemu-<commit>`: the QEMU release, this repository and OpenGLide.
+ - `source-wined3d-<version>`: the Wine release, a diff of all changes made to Wine's files, wine9x and this repository, with rebuild notes.
+
+The WineD3D build system and the Windows 9x changes are by [startergo](https://github.com/startergo/wined3d-windows). The build uses a pinned commit from [our fork](https://github.com/fkpn/wined3d-windows) of it.
 
 ## Donation
 If this project helps you relive the nostalgic memory of Good Old Windows Games, you can now donate in the course of supporting **Games Preservation** with QEMU. Your donation also motivates and encourages further research in making QEMU the ultimate platform for Retro Windows Games.

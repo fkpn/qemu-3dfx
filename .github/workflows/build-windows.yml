@@ -45,12 +45,21 @@ jobs:
         run: |
           QEMU_VERSION='${{ inputs.qemu_version }}' \
           DIST_DIR="$PWD/dist/qemu-3dfx-windows-x64" \
+          SOURCE_DIR="$PWD/dist/source-qemu" \
           bash scripts/build-qemu.sh
 
       - uses: actions/upload-artifact@v5
         with:
           name: qemu-3dfx-windows-x64-${{ github.sha }}
           path: dist/qemu-3dfx-windows-x64
+
+      # GPL: the source code goes out with the binaries
+      - uses: actions/upload-artifact@v5
+        with:
+          name: source-qemu-${{ github.sha }}
+          path: dist/source-qemu
+          compression-level: 0
+          if-no-files-found: error
 
   guest-wrappers:
     runs-on: ubuntu-latest
@@ -98,12 +107,20 @@ jobs:
             make flex bison wget curl git diffutils python
 
       - name: Build
-        run: DIST_DIR="$PWD/dist/wined3d" bash scripts/build-wined3d.sh --pin-toolchain '${{ matrix.wine }}'
+        run: DIST_DIR="$PWD/dist/wined3d" SOURCE_DIR="$PWD/dist/source-wined3d" bash scripts/build-wined3d.sh --pin-toolchain '${{ matrix.wine }}'
 
       - uses: actions/upload-artifact@v5
         with:
           name: wined3d-${{ matrix.wine }}
           path: dist/wined3d/${{ matrix.wine }}
+          if-no-files-found: error
+
+      # LGPL: the source code and the changes to it go out with the DLLs
+      - uses: actions/upload-artifact@v5
+        with:
+          name: source-wined3d-${{ matrix.wine }}
+          path: dist/source-wined3d/${{ matrix.wine }}
+          compression-level: 0
           if-no-files-found: error
 
   # One CD image for the guest: wrappers + every WineD3D version that built.

@@ -89,7 +89,8 @@ Attach the ISO to the VM, e.g. `-drive id=cd,if=none,media=cdrom,file=wrappers-<
 `scripts/build-wined3d.sh` builds Wine's `ddraw/d3d8/d3d9/wined3d` DLLs with the
 qemu-3dfx hooks from source, using
 [startergo/wined3d-windows](https://github.com/startergo/wined3d-windows) at a pinned
-commit (it uses [crag-hack/wine9x](https://github.com/crag-hack/wine9x) as its
+commit, fetched from [our fork](https://github.com/fkpn/wined3d-windows) so that it
+stays available, plus the fixes in `patches/wined3d/` (it uses [crag-hack/wine9x](https://github.com/crag-hack/wine9x) as its
 `wine9x-support` submodule). Run it from MSYS2 **MINGW32**:
 
 ```sh
@@ -105,6 +106,14 @@ on one CD image, with install notes in `WINED3D\README.TXT`.
 These builds do not announce themselves to the host the way kjliew's closed WineD3D
 builds do, so the host-side hash check (`ATTEST_IV` in `qemu-1/hw/mesa/mesagl_pfn.h`),
 which refuses GL contexts to six specific closed builds, does not affect them.
+
+## Publishing binaries
+
+Anyone who gets the binaries is entitled to their source (GPL for QEMU, LGPL for
+Wine). Set `SOURCE_DIR` when running `build-qemu.sh` or `build-wined3d.sh`, and
+`scripts/source-bundle.sh` collects it there: the release archives, our changes and
+the build scripts. CI does this on every run and uploads the `source-*` artifacts.
+Publish them together with the binaries.
 
 ## Moving to a new QEMU release
 

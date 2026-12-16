@@ -17,13 +17,16 @@
 #                  locally restore with: pacman -Syu
 #
 # Environment overrides:
-#   WINED3D_GIT  source repo   (default: https://github.com/startergo/wined3d-windows)
+#   WINED3D_GIT  source repo   (default: our fork of startergo/wined3d-windows,
+#                which keeps the pinned commit available)
 #   WINED3D_REF  pinned commit (default below; bump deliberately and test)
 #   DIST_DIR     output dir    (default: ./dist/wined3d)
+#   SOURCE_DIR   also collect the matching source code here, one folder per Wine
+#                version (for publishing)
 #
 set -euo pipefail
 
-WINED3D_GIT=${WINED3D_GIT:-https://github.com/startergo/wined3d-windows}
+WINED3D_GIT=${WINED3D_GIT:-https://github.com/fkpn/wined3d-windows}
 WINED3D_REF=${WINED3D_REF:-f2546c960ee4b8f9bd905b9dbe9d1b4eb7b386c4}
 WINE_VERSIONS_DEFAULT="6.0.4"
 
@@ -56,6 +59,12 @@ fi
 git -C "$SRC" fetch -q origin "$WINED3D_REF" 2>/dev/null || git -C "$SRC" fetch -q origin
 git -C "$SRC" -c advice.detachedHead=false checkout -q --force "$WINED3D_REF"
 git -C "$SRC" -c core.autocrlf=false submodule update -q --init --recursive --force
+# Our fixes on top of the pinned commit (the checkout above reset any earlier ones)
+for p in "$REPO"/patches/wined3d/*.patch; do
+    [ -f "$p" ] || continue
+    echo "applying ${p##*/}"
+    git -C "$SRC" apply "$p"
+done
 
 # --- 2. toolchain ------------------------------------------------------------
 if [ $PIN = 1 ]; then
@@ -114,12 +123,28 @@ for v in "${VERSIONS[@]}"; do
     rm -rf "${DIST:?}/$v"; mkdir -p "$DIST/$v"
     cp "$SRC/output/$v"/*.dll "$DIST/$v/"
     [ -f "$SRC/output/$v/build-timestamp" ] && cp "$SRC/output/$v/build-timestamp" "$DIST/$v/"
+    cp "$SRC/wine-$v/COPYING.LIB" "$DIST/$v/"
+    if [ -n "${SOURCE_DIR:-}" ]; then
+        bash "$REPO/scripts/source-bundle.sh" wined3d "$v" "$SRC" "$SOURCE_DIR/$v"
+    fi
 done
 
 cat > "$DIST/README.txt" <<EOF
-WineD3D for Windows 9x/XP guests (qemu-3dfx), built from
-$WINED3D_GIT @ $WINED3D_REF
-Wine is LGPL: source at https://dl.winehq.org/wine/source/
+WineD3D for Windows 9x/XP guests (qemu-3dfx)
+
+These DLLs are Wine, modified to run on Windows 9x under qemu-3dfx. They are free
+software under the GNU LGPL 2.1 or later (COPYING.LIB): you may share and change
+them, and you are entitled to their source code:
+ - Wine, as released: https://dl.winehq.org/wine/source/
+ - Build system and Windows 9x changes, by startergo:
+   $WINED3D_GIT
+   commit $WINED3D_REF
+   (original: https://github.com/startergo/wined3d-windows)
+ - Our fixes (patches/wined3d) and build script (scripts/build-wined3d.sh):
+   $(git -C "$REPO" remote get-url origin 2>/dev/null || echo "this repository")
+   commit $(git -C "$REPO" rev-parse HEAD)
+ - CI builds: the source-wined3d-<version> downloads of the same run hold Wine's
+   source, a diff of every change made to it, and notes on how to rebuild.
 
 Each folder holds one Wine version: DDRAW.DLL, D3D8.DLL, D3D9.DLL, WINED3D.DLL.
 Faster under QEMU: 4.12.1 to 8.0.2. Newer (9.x-11.x) only for games that need them.

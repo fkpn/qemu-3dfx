@@ -1,0 +1,18 @@
+diff --git a/build-ci.sh b/build-ci.sh
+index 8a4b4d4..e17c6a1 100755
+--- a/build-ci.sh
++++ b/build-ci.sh
+@@ -379,6 +379,13 @@ setup_cflags() {
+         perl -pi -e 's/^static CRITICAL_SECTION wined3d_cs = \{.*\};/\/\* runtime initialized for Win9x \*\//' "$wine_src/dlls/wined3d/wined3d_main.c"
+         perl -pi -e 's/^static CRITICAL_SECTION wined3d_wndproc_cs = \{.*\};/\/\* runtime initialized for Win9x \*\//' "$wine_src/dlls/wined3d/wined3d_main.c"
+         perl -pi -e 'if (/DisableThreadLibraryCalls/) { $_ .= "    InitializeCriticalSection(&wined3d_cs);\n    InitializeCriticalSection(&wined3d_wndproc_cs);\n" }' "$wine_src/dlls/wined3d/wined3d_main.c"
++        # Wine >= 6.0 adds wined3d_command_cs, which is not static and so escapes
++        # the two lines above; wined3d_dll_destroy() deletes it, and Win98's
++        # DeleteCriticalSection raises an access violation on an uninitialized one.
++        if grep -Eq '^(static )?CRITICAL_SECTION wined3d_command_cs = [{]' "$wine_src/dlls/wined3d/wined3d_main.c"; then
++            perl -pi -e 's/^(static )?CRITICAL_SECTION wined3d_command_cs = \{.*\};/\/\* runtime initialized for Win9x \*\//' "$wine_src/dlls/wined3d/wined3d_main.c"
++            perl -pi -e 'if (/InitializeCriticalSection\(&wined3d_wndproc_cs\);/) { $_ .= "    InitializeCriticalSection(&wined3d_command_cs);\n" }' "$wine_src/dlls/wined3d/wined3d_main.c"
++        fi
+     fi
+ 
+     # Win9x: AllocateLocallyUniqueId fails on Win98 (NT-only API, returns FALSE).

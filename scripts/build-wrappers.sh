@@ -73,6 +73,10 @@ cat > "$DIST/README.txt" <<EOF
 qemu-3dfx guest wrappers, commit $REV
 Use only with a QEMU built from the same commit ("featuring qemu-3dfx@$REV").
 
+Source code: $(git -C "$REPO" remote get-url origin 2>/dev/null || echo "this repository")
+commit $(git -C "$REPO" rev-parse HEAD), folder wrappers.
+Build it with scripts/build-wrappers.sh. License: LICENSE.TXT
+
 Windows 95/98/ME   (win9x\\)
   FXMEMMAP.VXD                         -> C:\\WINDOWS\\SYSTEM
   GLIDE.DLL, GLIDE2X.DLL, GLIDE3X.DLL  -> C:\\WINDOWS\\SYSTEM
@@ -88,6 +92,8 @@ OpenGL games       (game-dir\\)
                                           NOT the Windows system folder
 EOF
 if command -v unix2dos >/dev/null; then unix2dos -q "$DIST/README.txt"; else sed -i 's/$/\r/' "$DIST/README.txt"; fi
+
+cp "$REPO/LICENSE" "$DIST/LICENSE.TXT"
 
 # CD image to attach to the VM: -drive id=cd,if=none,media=cdrom,file=<iso> -device scsi-cd,drive=cd
 ISO=$DIST.iso

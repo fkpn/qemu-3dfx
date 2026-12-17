@@ -831,6 +831,13 @@ static void emuDropAll(void)
     for (int i = 0; i < EMU_BUF_SLOTS; i++)
         emuBuf[i].validLen = 0;
 }
+/* a new context that shares nothing: its buffer names start over */
+static void emuBufReset(void)
+{
+    for (int i = 0; i < EMU_BUF_SLOTS; i++)
+        free(emuBuf[i].raw);
+    memset(emuBuf, 0, sizeof(emuBuf));
+}
 static void emuPackDrop(void)
 {
     if (pixPackBuf)
@@ -17301,6 +17308,7 @@ wglChoosePixelFormatARB (HDC hdc,
 
 /* WGL_ARB_create_context */
 static int level;
+static uint32_t mcLastDC, mcLastRC;
 static HGLRC WINAPI COMPACT
 wglCreateContextAttribsARB(HDC hDC,
                            HGLRC hShareContext,
@@ -17327,6 +17335,12 @@ wglCreateContextAttribsARB(HDC hDC,
           currGLRC = 0;
           level = 0;
           InitClientStates();
+          /* The host replaced its context, but the new one gets the same
+           * handle, so wglMakeCurrent would not notice the change. */
+          mcLastDC = mcLastRC = 0;
+          emuBindReset(0);
+          emuBufReset();
+          bnPoolReset();
           GLwnd = WindowFromDC(hDC);
       }
   }
@@ -17763,12 +17777,14 @@ mglCreateContext (uint32_t arg0)
         currDC = arg0;
         currRC = MESAGL_MAGIC;
         InitClientStates();
+        emuBindReset(0);
+        emuBufReset();
+        bnPoolReset();
         GLwnd = WindowFromDC((HDC)arg0);
     }
     return currRC;
 }
 
-static uint32_t mcLastDC, mcLastRC;
 uint32_t PT_CALL COMPACT
 mglMakeCurrent (uint32_t arg0, uint32_t arg1)
 {
